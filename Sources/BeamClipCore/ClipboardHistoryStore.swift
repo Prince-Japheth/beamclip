@@ -51,9 +51,19 @@ public final class ClipboardHistoryStore: ObservableObject {
     }
 
     public var recentCopyTitle: String? {
-        guard settings.showRecentCopyNextToMenuIcon, let first = items.first else { return nil }
-        let title = first.displayTitle.replacingOccurrences(of: "\n", with: " ")
-        return title.count > 22 ? String(title.prefix(22)) + "…" : title
+        guard settings.showRecentCopyNextToMenuIcon,
+              let latest = items.max(by: { $0.lastCopiedAt < $1.lastCopiedAt }) else { return nil }
+        let raw: String
+        if latest.kind == .image {
+            if let ocr = latest.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines), !ocr.isEmpty {
+                raw = ocr.replacingOccurrences(of: "\n", with: " ")
+            } else {
+                raw = "Image"
+            }
+        } else {
+            raw = latest.displayTitle.replacingOccurrences(of: "\n", with: " ")
+        }
+        return raw.count > 22 ? String(raw.prefix(22)) + "…" : raw
     }
 
     public var storageBytesString: String {
@@ -155,8 +165,11 @@ public final class ClipboardHistoryStore: ObservableObject {
         }
         lastChangeCount = pb.changeCount
         if let idx = items.firstIndex(where: { $0.id == item.id }) {
-            items[idx].lastCopiedAt = Date()
+            let now = Date()
+            items[idx].lastCopiedAt = now
             items[idx].copyCount += 1
+            let moved = items.remove(at: idx)
+            items.insert(moved, at: 0)
             saveHistory()
         }
         if forcePaste || settings.pasteAutomatically {

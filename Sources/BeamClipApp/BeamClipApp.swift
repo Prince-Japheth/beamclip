@@ -15,6 +15,11 @@ struct BeamClipApp: App {
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
                     openWindow(id: "preferences")
+                },
+                onOpenAbout: {
+                    NSApp.setActivationPolicy(.regular)
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "about")
                 }
             )
             .frame(width: store.showPreviewPane ? 580 : 350, height: 490)
@@ -35,6 +40,58 @@ struct BeamClipApp: App {
             BeamClipPreferencesView(store: store)
         }
         .windowResizability(.contentSize)
+
+        Window("About BeamClip", id: "about") {
+            BeamClipAboutView()
+        }
+        .windowResizability(.contentSize)
+    }
+}
+
+private struct BeamClipAboutView: View {
+    var body: some View {
+        VStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(Color.primary.opacity(0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .stroke(Color.primary.opacity(0.14), lineWidth: 1)
+                    )
+                    .frame(width: 64, height: 64)
+                Image(systemName: "paperclip")
+                    .font(.system(size: 28, weight: .semibold))
+                    .foregroundStyle(.primary)
+            }
+
+            Text("BeamClip")
+                .font(.title2.weight(.bold))
+
+            Text("Version 1.0.0")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 8) {
+                Link("GitHub", destination: URL(string: "https://github.com/Prince-Japheth/beamclip")!)
+                Text("|").foregroundStyle(.tertiary)
+                Link("BeamLink Mac", destination: URL(string: "https://github.com/Prince-Japheth/beamlink-macos")!)
+                Text("|").foregroundStyle(.tertiary)
+                Link("BeamLink Android", destination: URL(string: "https://github.com/Prince-Japheth/beamlink-android")!)
+            }
+            .font(.callout)
+
+            Text("On-device Vision OCR clipboard manager.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.top, 2)
+
+            Text("Copyright © Prince Japheth")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 24)
+        .frame(width: 340)
     }
 }
 
@@ -65,6 +122,7 @@ private struct LiquidGlassBackground: NSViewRepresentable {
 struct BeamClipPopoverView: View {
     @ObservedObject var store: ClipboardHistoryStore
     var onOpenPreferences: () -> Void
+    var onOpenAbout: () -> Void
 
     @State private var selectedIndex: Int = 0
     @State private var hoveredID: UUID?
@@ -264,6 +322,9 @@ struct BeamClipPopoverView: View {
                         }
                         MaccyMenuRow(title: "Preferences...", shortcut: "⌘,") {
                             onOpenPreferences()
+                        }
+                        MaccyMenuRow(title: "About", shortcut: "") {
+                            onOpenAbout()
                         }
                         MaccyMenuRow(title: "Quit", shortcut: "⌘Q") {
                             store.handleQuit()

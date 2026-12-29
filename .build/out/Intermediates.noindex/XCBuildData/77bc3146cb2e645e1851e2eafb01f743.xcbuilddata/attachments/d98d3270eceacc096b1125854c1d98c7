@@ -1,0 +1,16 @@
+{
+  "" : {
+    "const-values" : "/Users/japheth/Desktop/Beamlink/beamclip/.build/out/Intermediates.noindex/BeamClip.build/Release/BeamClip-p.build/Objects-normal/arm64/BeamClip-primary.swiftconstvalues",
+    "dependencies" : "/Users/japheth/Desktop/Beamlink/beamclip/.build/out/Intermediates.noindex/BeamClip.build/Release/BeamClip-p.build/Objects-normal/arm64/BeamClip-primary.d",
+    "diagnostics" : "/Users/japheth/Desktop/Beamlink/beamclip/.build/out/Intermediates.noindex/BeamClip.build/Release/BeamClip-p.build/Objects-normal/arm64/BeamClip-primary.dia",
+    "emit-module-dependencies" : "/Users/japheth/Desktop/Beamlink/beamclip/.build/out/Intermediates.noindex/BeamClip.build/Release/BeamClip-p.build/Objects-normal/arm64/BeamClip-primary-emit-module.d",
+    "emit-module-diagnostics" : "/Users/japheth/Desktop/Beamlink/beamclip/.build/out/Intermediates.noindex/BeamClip.build/Release/BeamClip-p.build/Objects-normal/arm64/BeamClip-primary-emit-module.dia",
+    "pch" : "/Users/japheth/Desktop/Beamlink/beamclip/.build/out/Intermediates.noindex/BeamClip.build/Release/BeamClip-p.build/Objects-normal/arm64/BeamClip-primary-Bridging-header.pch",
+    "swift-dependencies" : "/Users/japheth/Desktop/Beamlink/beamclip/.build/out/Intermediates.noindex/BeamClip.build/Release/BeamClip-p.build/Objects-normal/arm64/BeamClip-primary.swiftdeps"
+  },
+  "/Users/japheth/Desktop/Beamlink/beamclip/Sources/BeamClipApp/BeamClipApp.swift" : {
+    "index-unit-output-path" : "/BeamClip.build/Release/BeamClip-p.build/Objects-normal/arm64/BeamClipApp.o",
+    "llvm-bc" : "/Users/japheth/Desktop/Beamlink/beamclip/.build/out/Intermediates.noindex/BeamClip.build/Release/BeamClip-p.build/Objects-normal/arm64/BeamClipApp.bc",
+    "object" : "/Users/japheth/Desktop/Beamlink/beamclip/.build/out/Intermediates.noindex/BeamClip.build/Release/BeamClip-p.build/Objects-normal/arm64/BeamClipApp.o"
+  }
+}

@@ -257,15 +257,22 @@ final class BeamClipAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             let win = NSWindow(contentViewController: hosting)
             win.title = "BeamClip Preferences"
             win.styleMask = [.titled, .closable, .miniaturizable]
+            win.setContentSize(NSSize(width: 520, height: 470))
             win.isReleasedWhenClosed = false
             win.delegate = self
             preferencesWindow = win
         }
         if let win = preferencesWindow {
+            win.setContentSize(NSSize(width: 520, height: 470))
+            win.layoutIfNeeded()
             centerWindow(win)
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
             win.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.async { [weak self, weak win] in
+                guard let self, let win else { return }
+                self.centerWindow(win)
+            }
         }
     }
 
@@ -282,12 +289,14 @@ final class BeamClipAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             win.isMovableByWindowBackground = true
             win.isOpaque = false
             win.backgroundColor = .clear
-            win.setContentSize(NSSize(width: 340, height: 280))
+            win.setContentSize(NSSize(width: 290, height: 275))
             win.isReleasedWhenClosed = false
             win.delegate = self
             aboutWindow = win
         }
         if let win = aboutWindow {
+            win.setContentSize(NSSize(width: 290, height: 275))
+            win.layoutIfNeeded()
             centerWindow(win)
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
@@ -334,29 +343,30 @@ private struct BeamClipAboutView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Link("GitHub", destination: URL(string: "https://github.com/Prince-Japheth/beamclip")!)
                     Text("|").foregroundStyle(.tertiary)
                     Link("BeamLink Mac", destination: URL(string: "https://github.com/Prince-Japheth/beamlink-macos")!)
                     Text("|").foregroundStyle(.tertiary)
-                    Link("BeamLink Android", destination: URL(string: "https://github.com/Prince-Japheth/beamlink-android")!)
+                    Link("Android", destination: URL(string: "https://github.com/Prince-Japheth/beamlink-android")!)
                 }
-                .font(.callout)
+                .font(.caption)
 
                 Text("On-device Vision OCR clipboard manager.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
                     .padding(.top, 2)
 
                 Text("Copyright © Prince Japheth")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 30)
+            .padding(.horizontal, 20)
             .padding(.top, 34)
-            .padding(.bottom, 24)
+            .padding(.bottom, 22)
         }
-        .frame(width: 340, height: 280)
+        .frame(width: 290, height: 275)
         .ignoresSafeArea()
     }
 }

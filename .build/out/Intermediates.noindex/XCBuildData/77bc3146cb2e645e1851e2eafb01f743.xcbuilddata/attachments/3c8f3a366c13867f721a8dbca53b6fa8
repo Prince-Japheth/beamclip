@@ -1,4 +1,0 @@
-module BeamClipCore {
-header "BeamClipCore-Swift.h"
-export *
-}

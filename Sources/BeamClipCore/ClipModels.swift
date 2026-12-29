@@ -184,22 +184,28 @@ public struct ClipItem: Identifiable, Codable, Sendable, Equatable {
 
 public enum VisionOCR {
     /// Extracts readable text from an image using Apple Vision (`VNRecognizeTextRequest`).
+    /// Falls back from `.accurate` to `.fast` if Neural Engine / E5RT throws on macOS 27.
     nonisolated public static func extractText(from imageData: Data) -> String? {
         guard let nsImage = NSImage(data: imageData),
               let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return nil
         }
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        do {
-            try handler.perform([request])
-            let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-            let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            return joined.isEmpty ? nil : joined
-        } catch {
-            return nil
+        for level in [VNRequestTextRecognitionLevel.accurate, .fast] {
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = level
+            request.usesLanguageCorrection = true
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            do {
+                try handler.perform([request])
+                let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !joined.isEmpty {
+                    return joined
+                }
+            } catch {
+                continue
+            }
         }
+        return nil
     }
 }

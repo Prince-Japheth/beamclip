@@ -7,8 +7,12 @@ import Foundation
 @MainActor
 public final class ClipboardHistoryStore: ObservableObject {
     @Published public private(set) var items: [ClipItem] = []
+    @Published public private(set) var menuBarRecentTitle: String?
     @Published public var settings: BeamClipSettings = BeamClipSettings() {
-        didSet { saveSettings() }
+        didSet {
+            saveSettings()
+            refreshMenuBarTitle()
+        }
     }
     @Published public var searchQuery: String = ""
     @Published public var showPreviewPane: Bool = false
@@ -20,7 +24,6 @@ public final class ClipboardHistoryStore: ObservableObject {
     private let settingsFile: URL
     private var timer: Timer?
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
-    private var suppressNextCapture = false
 
     public init(appFolderName: String = "BeamClip") {
         let base = FileManager.default.homeDirectoryForCurrentUser
@@ -33,6 +36,7 @@ public final class ClipboardHistoryStore: ObservableObject {
         try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
         loadSettings()
         loadHistory()
+        refreshMenuBarTitle()
         startMonitoring()
     }
 
@@ -51,8 +55,15 @@ public final class ClipboardHistoryStore: ObservableObject {
     }
 
     public var recentCopyTitle: String? {
+        menuBarRecentTitle
+    }
+
+    private func refreshMenuBarTitle() {
         guard settings.showRecentCopyNextToMenuIcon,
-              let latest = items.max(by: { $0.lastCopiedAt < $1.lastCopiedAt }) else { return nil }
+              let latest = items.max(by: { $0.lastCopiedAt < $1.lastCopiedAt }) else {
+            menuBarRecentTitle = nil
+            return
+        }
         let raw: String
         if latest.kind == .image {
             if let ocr = latest.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines), !ocr.isEmpty {
@@ -63,7 +74,7 @@ public final class ClipboardHistoryStore: ObservableObject {
         } else {
             raw = latest.displayTitle.replacingOccurrences(of: "\n", with: " ")
         }
-        return raw.count > 22 ? String(raw.prefix(22)) + "…" : raw
+        menuBarRecentTitle = raw.count > 22 ? String(raw.prefix(22)) + "…" : raw
     }
 
     public var storageBytesString: String {
@@ -122,6 +133,7 @@ public final class ClipboardHistoryStore: ObservableObject {
         if let name = item.imageFileName {
             try? FileManager.default.removeItem(at: imagesDir.appendingPathComponent(name))
         }
+        refreshMenuBarTitle()
         saveHistory()
     }
 
@@ -133,6 +145,7 @@ public final class ClipboardHistoryStore: ObservableObject {
             }
         }
         items.removeAll { !$0.isPinned }
+        refreshMenuBarTitle()
         saveHistory()
     }
 
@@ -148,7 +161,6 @@ public final class ClipboardHistoryStore: ObservableObject {
 
     public func copyItem(_ item: ClipItem, forcePaste: Bool = false) {
         let pb = NSPasteboard.general
-        suppressNextCapture = true
         pb.clearContents()
         switch item.kind {
         case .text:
@@ -170,6 +182,7 @@ public final class ClipboardHistoryStore: ObservableObject {
             items[idx].copyCount += 1
             let moved = items.remove(at: idx)
             items.insert(moved, at: 0)
+            refreshMenuBarTitle()
             saveHistory()
         }
         if forcePaste || settings.pasteAutomatically {
@@ -189,6 +202,7 @@ public final class ClipboardHistoryStore: ObservableObject {
             if let extracted = textToCopy, !extracted.isEmpty,
                let idx = items.firstIndex(where: { $0.id == item.id }) {
                 items[idx].ocrText = extracted
+                refreshMenuBarTitle()
                 saveHistory()
             }
         }
@@ -197,10 +211,10 @@ public final class ClipboardHistoryStore: ObservableObject {
             return nil
         }
         let pb = NSPasteboard.general
-        suppressNextCapture = true
         pb.clearContents()
         pb.setString(text, forType: .string)
         lastChangeCount = pb.changeCount
+        refreshMenuBarTitle()
         statusHint = "Copied OCR text"
         if pasteAfter {
             synthesizePaste()
@@ -265,10 +279,6 @@ public final class ClipboardHistoryStore: ObservableObject {
         guard pb.changeCount != lastChangeCount else { return }
         lastChangeCount = pb.changeCount
 
-        if suppressNextCapture {
-            suppressNextCapture = false
-            return
-        }
         if settings.turnOff { return }
 
         let frontApp = NSWorkspace.shared.frontmostApplication
@@ -323,6 +333,7 @@ public final class ClipboardHistoryStore: ObservableObject {
                 moved.lastCopiedAt = Date()
                 moved.copyCount += 1
                 items.insert(moved, at: 0)
+                refreshMenuBarTitle()
                 saveHistory()
                 return
             }
@@ -344,6 +355,7 @@ public final class ClipboardHistoryStore: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, let idx = self.items.firstIndex(where: { $0.id == itemId }) else { return }
                     self.items[idx].ocrText = extracted
+                    self.refreshMenuBarTitle()
                     self.saveHistory()
                 }
             }
@@ -351,7 +363,9 @@ public final class ClipboardHistoryStore: ObservableObject {
     }
 
     private func prepend(_ item: ClipItem) {
-        items.insert(item, at: 0)
+        var entry = item
+        entry.lastCopiedAt = Date()
+        items.insert(entry, at: 0)
         var unpinnedCount = 0
         items = items.filter { entry in
             if entry.isPinned { return true }
@@ -362,6 +376,7 @@ public final class ClipboardHistoryStore: ObservableObject {
             }
             return false
         }
+        refreshMenuBarTitle()
         saveHistory()
     }
 
@@ -369,6 +384,7 @@ public final class ClipboardHistoryStore: ObservableObject {
         guard let data = try? Data(contentsOf: historyFile),
               let decoded = try? JSONDecoder().decode([ClipItem].self, from: data) else { return }
         self.items = decoded
+        refreshMenuBarTitle()
     }
 
     private func saveHistory() {

@@ -28,11 +28,12 @@ struct BeamClipApp: App {
                 if store.settings.showMenuIcon {
                     Image(systemName: "paperclip")
                 }
-                if let recent = store.recentCopyTitle {
+                if let recent = store.menuBarRecentTitle {
                     Text(recent)
                         .font(.caption)
                 }
             }
+            .id(store.menuBarRecentTitle ?? "")
         }
         .menuBarExtraStyle(.window)
 
@@ -218,6 +219,12 @@ struct BeamClipPopoverView: View {
                             LazyVStack(spacing: 1) {
                                 ForEach(Array(visibleItems.enumerated()), id: \.element.id) { index, item in
                                     let isSelected = index == selectedIndex || hoveredID == item.id
+                                    if index > 0 && visibleItems[index - 1].isPinned != item.isPinned {
+                                        Divider()
+                                            .opacity(0.35)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 3)
+                                    }
                                     MaccyRow(
                                         item: item,
                                         imageURL: store.imageURL(for: item),

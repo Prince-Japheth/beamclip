@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import ServiceManagement
 
 /// Persistent clipboard history store with full Maccy-compatible settings, robust screenshot capture,
 /// pinning with custom hotkeys, background Vision OCR, and instant search.
@@ -12,6 +13,9 @@ public final class ClipboardHistoryStore: ObservableObject {
         didSet {
             if oldValue.openPreviewAutomatically != settings.openPreviewAutomatically {
                 showPreviewPane = settings.openPreviewAutomatically
+            }
+            if oldValue.launchAtLogin != settings.launchAtLogin {
+                Self.applyLaunchAtLogin(enabled: settings.launchAtLogin)
             }
             saveSettings()
             refreshMenuBarTitle()
@@ -39,6 +43,9 @@ public final class ClipboardHistoryStore: ObservableObject {
         try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
         loadSettings()
         showPreviewPane = settings.openPreviewAutomatically
+        if Bundle.main.bundlePath.hasSuffix(".app") {
+            Self.applyLaunchAtLogin(enabled: settings.launchAtLogin)
+        }
         loadHistory()
         refreshMenuBarTitle()
         startMonitoring()
@@ -415,5 +422,42 @@ public final class ClipboardHistoryStore: ObservableObject {
         guard let data = try? JSONEncoder().encode(settings) else { return }
         try? data.write(to: settingsFile, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: settingsFile.path)
+    }
+
+    public static func applyLaunchAtLogin(enabled: Bool) {
+        if Bundle.main.bundlePath.hasSuffix(".app") {
+            let service = SMAppService.mainApp
+            do {
+                if enabled {
+                    if service.status != .enabled {
+                        try service.register()
+                    }
+                } else {
+                    if service.status == .enabled {
+                        try service.unregister()
+                    }
+                }
+            } catch {
+                // Fallback handled by LaunchAgent below
+            }
+        }
+        let agentsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        let plistURL = agentsDir.appendingPathComponent("com.beamlink.beamclip.plist")
+        if enabled {
+            try? FileManager.default.createDirectory(at: agentsDir, withIntermediateDirectories: true)
+            let appExec = "/Applications/BeamClip.app/Contents/MacOS/BeamClip"
+            let plist: [String: Any] = [
+                "Label": "com.beamlink.beamclip",
+                "ProgramArguments": [appExec],
+                "RunAtLoad": true,
+                "KeepAlive": false
+            ]
+            if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
+                try? data.write(to: plistURL, options: .atomic)
+            }
+        } else {
+            try? FileManager.default.removeItem(at: plistURL)
+        }
     }
 }

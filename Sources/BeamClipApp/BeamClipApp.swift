@@ -89,7 +89,7 @@ final class BeamClipAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             onClosePanel: { [weak self] in self?.closePanel() }
         )
         .frame(width: width, height: 490)
-        .padding(EdgeInsets(top: 2, leading: 6, bottom: 8, trailing: 6))
+        .padding(EdgeInsets(top: 5, leading: 6, bottom: 8, trailing: 6))
         hostingView.rootView = AnyView(root)
     }
 

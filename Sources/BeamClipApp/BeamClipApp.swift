@@ -1,70 +1,324 @@
 import AppKit
 import BeamClipCore
+import Combine
 import SwiftUI
 
 @main
-struct BeamClipApp: App {
-    @StateObject private var store = ClipboardHistoryStore()
-    @Environment(\.openWindow) private var openWindow
+enum BeamClipMain {
+    @MainActor
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = BeamClipAppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
+    }
+}
 
-    var body: some Scene {
-        MenuBarExtra {
-            BeamClipPopoverView(
-                store: store,
-                onOpenPreferences: {
-                    NSApp.setActivationPolicy(.regular)
-                    NSApp.activate(ignoringOtherApps: true)
-                    openWindow(id: "preferences")
-                },
-                onOpenAbout: {
-                    NSApp.setActivationPolicy(.regular)
-                    NSApp.activate(ignoringOtherApps: true)
-                    openWindow(id: "about")
-                }
-            )
-            .frame(width: store.showPreviewPane ? 580 : 350, height: 490)
-        } label: {
-            HStack(spacing: 4) {
-                if store.settings.showMenuIcon {
-                    Image(systemName: "paperclip")
-                }
-                if let recent = store.menuBarRecentTitle {
-                    Text(recent)
-                        .font(.caption)
+private final class FloatingClipPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+}
+
+@MainActor
+final class BeamClipAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let store = ClipboardHistoryStore()
+    private var statusItem: NSStatusItem!
+    private var panel: FloatingClipPanel!
+    private var hostingView: NSHostingView<AnyView>!
+    private var preferencesWindow: NSWindow?
+    private var aboutWindow: NSWindow?
+    private var cancellables = Set<AnyCancellable>()
+    private var globalMouseMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var openToken = UUID()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        configureStatusItem()
+        configurePanel()
+        bindStore()
+    }
+
+    private func configureStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        guard let button = statusItem.button else { return }
+        button.target = self
+        button.action = #selector(statusItemClicked(_:))
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        updateStatusItemAppearance()
+    }
+
+    private func configurePanel() {
+        panel = FloatingClipPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 356, height: 500),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .statusBar
+        panel.acceptsMouseMovedEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.isMovable = false
+        panel.hidesOnDeactivate = false
+        panel.delegate = self
+
+        hostingView = NSHostingView(rootView: AnyView(EmptyView()))
+        hostingView.wantsLayer = true
+        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        hostingView.layer?.masksToBounds = false
+        panel.contentView = hostingView
+        rebuildRootView()
+    }
+
+    private func rebuildRootView() {
+        let width: CGFloat = store.showPreviewPane ? 660 : 420
+        let root = BeamClipPopoverView(
+            store: store,
+            openToken: openToken,
+            onOpenPreferences: { [weak self] in self?.openPreferences() },
+            onOpenAbout: { [weak self] in self?.openAbout() },
+            onClosePanel: { [weak self] in self?.closePanel() }
+        )
+        .frame(width: width, height: 490)
+        .padding(EdgeInsets(top: 2, leading: 6, bottom: 8, trailing: 6))
+        hostingView.rootView = AnyView(root)
+    }
+
+    private func bindStore() {
+        store.$menuBarRecentTitle
+            .combineLatest(store.$settings)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _ in
+                self?.updateStatusItemAppearance()
+            }
+            .store(in: &cancellables)
+
+        store.$showPreviewPane
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.rebuildRootView()
+                if self.panel.isVisible {
+                    self.positionPanel(anchorToStatusButton: false)
                 }
             }
-            .id(store.menuBarRecentTitle ?? "")
-        }
-        .menuBarExtraStyle(.window)
+            .store(in: &cancellables)
+    }
 
-        Window("BeamClip Preferences", id: "preferences") {
-            BeamClipPreferencesView(store: store)
+    private func updateStatusItemAppearance() {
+        guard let button = statusItem?.button else { return }
+        if store.settings.showMenuIcon {
+            let img = NSImage(systemSymbolName: "paperclip", accessibilityDescription: "BeamClip")
+            img?.isTemplate = true
+            button.image = img
+            button.imagePosition = .imageLeading
+        } else {
+            button.image = nil
+            button.imagePosition = .noImage
         }
-        .windowResizability(.contentSize)
+        if let recent = store.menuBarRecentTitle, !recent.isEmpty {
+            button.title = " \(recent)"
+        } else {
+            button.title = ""
+        }
+    }
 
-        Window("About BeamClip", id: "about") {
-            BeamClipAboutView()
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        if panel.isVisible {
+            closePanel()
+        } else {
+            openPanel()
         }
-        .windowStyle(.hiddenTitleBar)
-        .windowResizability(.contentSize)
+    }
+
+    private func openPanel() {
+        openToken = UUID()
+        store.showPreviewPane = store.settings.openPreviewAutomatically
+        rebuildRootView()
+        positionPanel(anchorToStatusButton: true)
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        statusItem.button?.highlight(true)
+        installMonitors()
+    }
+
+    private func closePanel() {
+        removeMonitors()
+        if panel.isVisible {
+            panel.orderOut(nil)
+        }
+        statusItem.button?.highlight(false)
+    }
+
+    private func positionPanel(anchorToStatusButton: Bool) {
+        hostingView.layoutSubtreeIfNeeded()
+        let fitted = hostingView.fittingSize
+        let targetWidth = max(420, ceil(fitted.width))
+        let targetHeight = max(200, ceil(fitted.height))
+        let targetSize = NSSize(width: targetWidth, height: targetHeight)
+
+        let buttonScreenRect: NSRect? = statusItem.button.flatMap { button in
+            guard let btnWindow = button.window else { return nil }
+            return btnWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        }
+        let screenFrame: NSRect = {
+            if let btnRect = buttonScreenRect,
+               let screen = NSScreen.screens.first(where: { $0.frame.intersects(btnRect) }) {
+                return screen.frame
+            }
+            return NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        }()
+
+        var originX: CGFloat
+        var topY: CGFloat
+        if anchorToStatusButton, let btnRect = buttonScreenRect {
+            originX = btnRect.minX - 6
+            topY = btnRect.minY
+        } else {
+            originX = panel.frame.origin.x
+            topY = panel.frame.maxY
+        }
+
+        let maxOriginX = screenFrame.maxX - targetSize.width - 4
+        let minOriginX = screenFrame.minX + 4
+        if maxOriginX >= minOriginX {
+            originX = min(max(originX, minOriginX), maxOriginX)
+        } else {
+            originX = screenFrame.minX
+        }
+        let originY = topY - targetSize.height
+        let newFrame = NSRect(origin: NSPoint(x: originX, y: originY), size: targetSize)
+        hostingView.frame = NSRect(origin: .zero, size: targetSize)
+        panel.setFrame(newFrame, display: true, animate: false)
+    }
+
+    private func installMonitors() {
+        removeMonitors()
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.panel.isVisible else { return }
+                let mouseLoc = NSEvent.mouseLocation
+                if self.panel.frame.contains(mouseLoc) { return }
+                if let button = self.statusItem.button, let btnWindow = button.window {
+                    let btnRect = btnWindow.convertToScreen(button.convert(button.bounds, to: nil))
+                    if btnRect.contains(mouseLoc) { return }
+                }
+                self.closePanel()
+            }
+        }
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53, let self, self.panel.isVisible {
+                self.closePanel()
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func removeMonitors() {
+        if let globalMouseMonitor {
+            NSEvent.removeMonitor(globalMouseMonitor)
+            self.globalMouseMonitor = nil
+        }
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
+        }
+    }
+
+    private func centerWindow(_ window: NSWindow) {
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main
+        guard let visible = screen?.visibleFrame else {
+            window.center()
+            return
+        }
+        let size = window.frame.size
+        window.setFrameOrigin(NSPoint(
+            x: visible.origin.x + floor((visible.width - size.width) / 2),
+            y: visible.origin.y + floor((visible.height - size.height) / 2)
+        ))
+    }
+
+    private func openPreferences() {
+        closePanel()
+        if preferencesWindow == nil {
+            let hosting = NSHostingController(rootView: BeamClipPreferencesView(store: store))
+            let win = NSWindow(contentViewController: hosting)
+            win.title = "BeamClip Preferences"
+            win.styleMask = [.titled, .closable, .miniaturizable]
+            win.isReleasedWhenClosed = false
+            win.delegate = self
+            preferencesWindow = win
+        }
+        if let win = preferencesWindow {
+            centerWindow(win)
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+            win.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private func openAbout() {
+        closePanel()
+        if aboutWindow == nil {
+            let hosting = NSHostingController(rootView: BeamClipAboutView())
+            hosting.safeAreaRegions = []
+            let win = NSWindow(contentViewController: hosting)
+            win.title = "About BeamClip"
+            win.styleMask = [.titled, .closable, .fullSizeContentView]
+            win.titleVisibility = .hidden
+            win.titlebarAppearsTransparent = true
+            win.isMovableByWindowBackground = true
+            win.isOpaque = false
+            win.backgroundColor = .clear
+            win.setContentSize(NSSize(width: 340, height: 280))
+            win.isReleasedWhenClosed = false
+            win.delegate = self
+            aboutWindow = win
+        }
+        if let win = aboutWindow {
+            centerWindow(win)
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+            win.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if preferencesWindow?.isVisible != true && aboutWindow?.isVisible != true {
+            NSApp.setActivationPolicy(.accessory)
+        }
     }
 }
 
 private struct BeamClipAboutView: View {
     var body: some View {
         ZStack {
-            LiquidGlassBackground(cornerRadius: 22)
+            LiquidGlassBackground(cornerRadius: 24)
+                .ignoresSafeArea()
                 .overlay(
-                    RoundedRectangle(cornerRadius: 22)
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
                         .stroke(Color.white.opacity(0.18), lineWidth: 0.75)
+                        .ignoresSafeArea()
                 )
 
             VStack(spacing: 12) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 18)
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .fill(Color.white.opacity(0.12))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 18)
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
                                 .stroke(Color.white.opacity(0.24), lineWidth: 0.75)
                         )
                         .frame(width: 68, height: 68)
@@ -99,15 +353,17 @@ private struct BeamClipAboutView: View {
                     .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 30)
-            .padding(.vertical, 26)
+            .padding(.top, 34)
+            .padding(.bottom, 24)
         }
-        .frame(width: 340, height: 270)
+        .frame(width: 340, height: 280)
+        .ignoresSafeArea()
     }
 }
 
 /// Pure Liquid Glass behind-window blur (alphaValue = 1.0 required for live WindowServer compositing).
 private struct LiquidGlassBackground: NSViewRepresentable {
-    var cornerRadius: CGFloat = 14
+    var cornerRadius: CGFloat = 24
     func makeNSView(context: Context) -> NSVisualEffectView {
         let v = NSVisualEffectView()
         v.material = .popover
@@ -116,6 +372,7 @@ private struct LiquidGlassBackground: NSViewRepresentable {
         v.alphaValue = 1.0
         v.wantsLayer = true
         v.layer?.cornerRadius = cornerRadius
+        v.layer?.cornerCurve = .continuous
         v.layer?.masksToBounds = true
         return v
     }
@@ -125,15 +382,20 @@ private struct LiquidGlassBackground: NSViewRepresentable {
         nsView.blendingMode = .behindWindow
         nsView.state = .active
         nsView.alphaValue = 1.0
+        nsView.layer?.cornerRadius = cornerRadius
+        nsView.layer?.cornerCurve = .continuous
     }
 }
 
-/// Maccy-inspired Liquid Glass clipboard popover with blue selection highlight, right-aligned
-/// shortcuts, reliable NSEvent key monitor for ⇧⌘V OCR paste, AND visible OCR button fallback.
+/// Maccy-inspired Liquid Glass clipboard popover with rounded 24pt continuous corners,
+/// highlight defaulting to the last copied item, one-click pin/unpin, reliable ⇧⌘V OCR paste,
+/// and visible OCR button fallback.
 struct BeamClipPopoverView: View {
     @ObservedObject var store: ClipboardHistoryStore
+    var openToken: UUID
     var onOpenPreferences: () -> Void
     var onOpenAbout: () -> Void
+    var onClosePanel: () -> Void
 
     @State private var selectedIndex: Int = 0
     @State private var hoveredID: UUID?
@@ -149,9 +411,24 @@ struct BeamClipPopoverView: View {
         return visibleItems[selectedIndex]
     }
 
+    private func selectMostRecentItem() {
+        if store.searchQuery.isEmpty,
+           let latestID = store.mostRecentItemID,
+           let idx = visibleItems.firstIndex(where: { $0.id == latestID }) {
+            selectedIndex = idx
+        } else {
+            selectedIndex = 0
+        }
+    }
+
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
         ZStack {
-            LiquidGlassBackground()
+            LiquidGlassBackground(cornerRadius: 24)
+                .overlay(
+                    shape.stroke(Color.white.opacity(0.18), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
 
             VStack(spacing: 0) {
                 // Header
@@ -192,8 +469,8 @@ struct BeamClipPopoverView: View {
                         .buttonStyle(.plain)
                         .help("Toggle preview (⌃Space)")
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
 
                     Divider().opacity(0.45)
                 }
@@ -218,11 +495,12 @@ struct BeamClipPopoverView: View {
                         ScrollView {
                             LazyVStack(spacing: 1) {
                                 ForEach(Array(visibleItems.enumerated()), id: \.element.id) { index, item in
-                                    let isSelected = index == selectedIndex || hoveredID == item.id
+                                    let isSelected = index == selectedIndex
+                                    let isHovered = hoveredID == item.id
                                     if index > 0 && visibleItems[index - 1].isPinned != item.isPinned {
                                         Divider()
                                             .opacity(0.35)
-                                            .padding(.horizontal, 10)
+                                            .padding(.horizontal, 12)
                                             .padding(.vertical, 3)
                                     }
                                     MaccyRow(
@@ -232,29 +510,45 @@ struct BeamClipPopoverView: View {
                                         showSpecialSymbols: store.settings.showSpecialSymbols,
                                         shortcutLabel: shortcutHint(for: index, item: item),
                                         isSelected: isSelected,
+                                        isHovered: isHovered,
+                                        onTogglePin: {
+                                            store.togglePin(item)
+                                        },
                                         onCopyOCR: item.kind == .image ? {
                                             store.copyAndPasteOCRText(of: item, pasteAfter: true)
+                                            onClosePanel()
                                         } : nil
                                     )
                                     .onHover { inside in
                                         if inside {
                                             hoveredID = item.id
                                             selectedIndex = index
+                                        } else if hoveredID == item.id {
+                                            hoveredID = nil
                                         }
                                     }
                                     .onTapGesture {
                                         selectedIndex = index
                                         store.copyItem(item)
+                                        onClosePanel()
                                     }
                                     .contextMenu {
-                                        Button("Copy") { store.copyItem(item) }
-                                        Button("Copy & Paste") { store.copyItem(item, forcePaste: true) }
+                                        Button("Copy") {
+                                            store.copyItem(item)
+                                            onClosePanel()
+                                        }
+                                        Button("Copy & Paste") {
+                                            store.copyItem(item, forcePaste: true)
+                                            onClosePanel()
+                                        }
                                         if item.kind == .image {
                                             Button("Copy & Paste OCR Text (⇧⌘V)") {
                                                 store.copyAndPasteOCRText(of: item, pasteAfter: true)
+                                                onClosePanel()
                                             }
                                             Button("Copy OCR Text Only") {
                                                 store.copyAndPasteOCRText(of: item, pasteAfter: false)
+                                                onClosePanel()
                                             }
                                         }
                                         Button(item.isPinned ? "Unpin (⌥P)" : "Pin (⌥P)") {
@@ -267,7 +561,7 @@ struct BeamClipPopoverView: View {
                                     }
                                 }
                             }
-                            .padding(.vertical, 4)
+                            .padding(.vertical, 5)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -281,10 +575,11 @@ struct BeamClipPopoverView: View {
                                     .resizable()
                                     .aspectRatio(contentMode: .fit)
                                     .frame(maxWidth: .infinity, maxHeight: 190)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                                 Button("Paste OCR Text") {
                                     store.copyAndPasteOCRText(of: item, pasteAfter: true)
+                                    onClosePanel()
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
@@ -347,20 +642,33 @@ struct BeamClipPopoverView: View {
                             store.handleQuit()
                         }
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 6)
                 }
             }
+            .clipShape(shape)
         }
         .onAppear {
             searchFocused = true
-            selectedIndex = 0
+            hoveredID = nil
+            selectMostRecentItem()
             installKeyMonitor()
         }
         .onDisappear {
+            hoveredID = nil
             removeKeyMonitor()
         }
+        .onChange(of: openToken) { _, _ in
+            searchFocused = true
+            hoveredID = nil
+            selectMostRecentItem()
+        }
         .onChange(of: store.searchQuery) { _, _ in
-            selectedIndex = 0
+            selectMostRecentItem()
+        }
+        .onChange(of: store.mostRecentItemID) { _, _ in
+            if store.searchQuery.isEmpty {
+                selectMostRecentItem()
+            }
         }
         .onChange(of: store.statusHint) { _, newVal in
             guard newVal != nil else { return }
@@ -377,9 +685,10 @@ struct BeamClipPopoverView: View {
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
             // Shift+Cmd+V -> Copy & Paste OCR text of selected image!
-            if flags == [.command, .shift], chars == "v" {
+            if flags == [.command, .shift], (chars == "v" || event.keyCode == 9) {
                 if let item = selectedItem, item.kind == .image {
                     store.copyAndPasteOCRText(of: item, pasteAfter: true)
+                    onClosePanel()
                     return nil
                 }
             }
@@ -388,8 +697,8 @@ struct BeamClipPopoverView: View {
                 onOpenPreferences()
                 return nil
             }
-            // Option+P -> Pin/Unpin
-            if flags == [.option], chars == "p" {
+            // Option+P -> Pin/Unpin (keyCode 35 works even when Option+P produces π)
+            if flags == [.option], (event.keyCode == 35 || chars == "p") {
                 if let item = selectedItem {
                     store.togglePin(item)
                     return nil
@@ -420,6 +729,7 @@ struct BeamClipPopoverView: View {
             if event.keyCode == 36 {
                 if let item = selectedItem {
                     store.copyItem(item)
+                    onClosePanel()
                     return nil
                 }
             }
@@ -427,6 +737,7 @@ struct BeamClipPopoverView: View {
             if flags == [.command], let num = Int(chars), (1...9).contains(num) {
                 if num - 1 < visibleItems.count {
                     store.copyItem(visibleItems[num - 1])
+                    onClosePanel()
                     return nil
                 }
             }
@@ -456,6 +767,8 @@ private struct MaccyRow: View {
     let showSpecialSymbols: Bool
     let shortcutLabel: String
     let isSelected: Bool
+    let isHovered: Bool
+    let onTogglePin: () -> Void
     let onCopyOCR: (() -> Void)?
 
     var body: some View {
@@ -465,7 +778,7 @@ private struct MaccyRow: View {
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(maxWidth: 68, maxHeight: imageHeight, alignment: .leading)
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 if let ocr = item.ocrText, !ocr.isEmpty {
                     Text(ocr.replacingOccurrences(of: "\n", with: " "))
                         .font(.callout)
@@ -491,28 +804,32 @@ private struct MaccyRow: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.24)))
+                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.white.opacity(0.24)))
                     .help("Copy & paste OCR text (⇧⌘V)")
             }
 
-            if item.isPinned {
-                Image(systemName: "pin.fill")
-                    .font(.caption2)
-                    .foregroundStyle(isSelected ? Color.white.opacity(0.95) : Color.accentColor)
-            }
-            if !shortcutLabel.isEmpty && shortcutLabel != "pin" {
-                Text(shortcutLabel)
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(isSelected ? Color.white.opacity(0.9) : Color.secondary)
+            if item.isPinned || isHovered {
+                Button(action: onTogglePin) {
+                    Image(systemName: item.isPinned ? "pin.fill" : "pin")
+                        .font(.caption2)
+                        .foregroundStyle(
+                            isSelected
+                                ? Color.white.opacity(item.isPinned ? 0.95 : 0.75)
+                                : (item.isPinned ? Color.accentColor : Color.secondary)
+                        )
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(item.isPinned ? "Unpin (⌥P)" : "Pin (⌥P)")
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, item.kind == .image ? 4 : 5)
         .background(
-            RoundedRectangle(cornerRadius: 5)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(isSelected ? Color.accentColor : Color.clear)
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 6)
         )
         .contentShape(Rectangle())
     }
@@ -551,9 +868,9 @@ private struct MaccyMenuRow: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
             .background(
-                RoundedRectangle(cornerRadius: 5)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(hovered ? Color.accentColor : Color.clear)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 6)
             )
             .contentShape(Rectangle())
         }

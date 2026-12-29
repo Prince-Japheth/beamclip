@@ -102,7 +102,7 @@ struct BeamClipPreferencesView: View {
                 }
             }
             Stepper("Image height: \(Int(store.settings.imageHeight))", value: $store.settings.imageHeight, in: 24...80, step: 4)
-            Toggle("Open Preview automatically", isOn: $store.settings.openPreviewAutomatically)
+            Toggle("Open Preview pane by default", isOn: $store.settings.openPreviewAutomatically)
             Stepper("Preview delay: \(store.settings.previewDelayMs) ms", value: $store.settings.previewDelayMs, in: 200...4000, step: 100)
             Picker("Highlight matches", selection: $store.settings.highlightMatches) {
                 ForEach(ClipHighlightStyle.allCases, id: \.self) { style in

@@ -10,12 +10,15 @@ public final class ClipboardHistoryStore: ObservableObject {
     @Published public private(set) var menuBarRecentTitle: String?
     @Published public var settings: BeamClipSettings = BeamClipSettings() {
         didSet {
+            if oldValue.openPreviewAutomatically != settings.openPreviewAutomatically {
+                showPreviewPane = settings.openPreviewAutomatically
+            }
             saveSettings()
             refreshMenuBarTitle()
         }
     }
     @Published public var searchQuery: String = ""
-    @Published public var showPreviewPane: Bool = false
+    @Published public var showPreviewPane: Bool = true
     @Published public var statusHint: String?
 
     public let storageDir: URL
@@ -35,6 +38,7 @@ public final class ClipboardHistoryStore: ObservableObject {
         self.settingsFile = base.appendingPathComponent("settings.json")
         try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
         loadSettings()
+        showPreviewPane = settings.openPreviewAutomatically
         loadHistory()
         refreshMenuBarTitle()
         startMonitoring()
@@ -56,6 +60,10 @@ public final class ClipboardHistoryStore: ObservableObject {
 
     public var recentCopyTitle: String? {
         menuBarRecentTitle
+    }
+
+    public var mostRecentItemID: UUID? {
+        items.max(by: { $0.lastCopiedAt < $1.lastCopiedAt })?.id
     }
 
     private func refreshMenuBarTitle() {
@@ -117,6 +125,10 @@ public final class ClipboardHistoryStore: ObservableObject {
     public func togglePin(_ item: ClipItem) {
         guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
         items[idx].isPinned.toggle()
+        if !items[idx].isPinned {
+            items[idx].pinKey = nil
+        }
+        refreshMenuBarTitle()
         saveHistory()
     }
 

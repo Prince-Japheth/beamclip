@@ -2,27 +2,22 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-/// Persistent clipboard history store with robust NSPasteboard monitoring (including screenshots
-/// stored as PNG, TIFF, JPEG, NSImage objects, or image file URLs), pinning, background Vision OCR,
-/// and instant multi-token search.
+/// Persistent clipboard history store with full Maccy-compatible settings, robust screenshot capture,
+/// pinning with custom hotkeys, background Vision OCR, and instant search.
 @MainActor
 public final class ClipboardHistoryStore: ObservableObject {
     @Published public private(set) var items: [ClipItem] = []
+    @Published public var settings: BeamClipSettings = BeamClipSettings() {
+        didSet { saveSettings() }
+    }
     @Published public var searchQuery: String = ""
-    @Published public var maxItems: Int = 200
-    @Published public var ocrEnabled: Bool = true
     @Published public var showPreviewPane: Bool = false
     @Published public var statusHint: String?
-    @Published public var ignoredBundleIDs: Set<String> = [
-        "com.1password.1password",
-        "com.agilebits.onepassword7",
-        "com.bitwarden.desktop",
-        "com.apple.keychainaccess"
-    ]
 
     public let storageDir: URL
     private let imagesDir: URL
     private let historyFile: URL
+    private let settingsFile: URL
     private var timer: Timer?
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
     private var suppressNextCapture = false
@@ -34,17 +29,47 @@ public final class ClipboardHistoryStore: ObservableObject {
         self.storageDir = base
         self.imagesDir = base.appendingPathComponent("images", isDirectory: true)
         self.historyFile = base.appendingPathComponent("history.json")
+        self.settingsFile = base.appendingPathComponent("settings.json")
         try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
-        load()
+        loadSettings()
+        loadHistory()
         startMonitoring()
     }
 
     public var filteredItems: [ClipItem] {
-        let matching = items.filter { $0.matches(query: searchQuery) }
+        let matching = items.filter { $0.matches(query: searchQuery, mode: settings.searchMode) }
         return matching.sorted { a, b in
-            if a.isPinned != b.isPinned { return a.isPinned && !b.isPinned }
-            return a.createdAt > b.createdAt
+            if a.isPinned != b.isPinned {
+                return settings.pinTo == .top ? (a.isPinned && !b.isPinned) : (!a.isPinned && b.isPinned)
+            }
+            switch settings.sortBy {
+            case .lastCopy: return a.lastCopiedAt > b.lastCopiedAt
+            case .firstCopy: return a.createdAt < b.createdAt
+            case .copyCount: return a.copyCount > b.copyCount
+            }
         }
+    }
+
+    public var recentCopyTitle: String? {
+        guard settings.showRecentCopyNextToMenuIcon, let first = items.first else { return nil }
+        let title = first.displayTitle.replacingOccurrences(of: "\n", with: " ")
+        return title.count > 22 ? String(title.prefix(22)) + "…" : title
+    }
+
+    public var storageBytesString: String {
+        let fm = FileManager.default
+        var total: Int64 = 0
+        if let attrs = try? fm.attributesOfItem(atPath: historyFile.path), let s = attrs[.size] as? Int64 {
+            total += s
+        }
+        if let files = try? fm.contentsOfDirectory(at: imagesDir, includingPropertiesForKeys: [.fileSizeKey]) {
+            for f in files {
+                if let vals = try? f.resourceValues(forKeys: [.fileSizeKey]), let s = vals.fileSize {
+                    total += Int64(s)
+                }
+            }
+        }
+        return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
     }
 
     public func imageURL(for item: ClipItem) -> URL? {
@@ -71,7 +96,15 @@ public final class ClipboardHistoryStore: ObservableObject {
     public func togglePin(_ item: ClipItem) {
         guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
         items[idx].isPinned.toggle()
-        save()
+        saveHistory()
+    }
+
+    public func updatePin(id: UUID, key: String?, title: String?, content: String?) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        items[idx].pinKey = key?.isEmpty == true ? nil : key
+        items[idx].customTitle = title?.isEmpty == true ? nil : title
+        if let content { items[idx].text = content }
+        saveHistory()
     }
 
     public func delete(_ item: ClipItem) {
@@ -79,7 +112,7 @@ public final class ClipboardHistoryStore: ObservableObject {
         if let name = item.imageFileName {
             try? FileManager.default.removeItem(at: imagesDir.appendingPathComponent(name))
         }
-        save()
+        saveHistory()
     }
 
     public func clearUnpinned() {
@@ -90,10 +123,20 @@ public final class ClipboardHistoryStore: ObservableObject {
             }
         }
         items.removeAll { !$0.isPinned }
-        save()
+        saveHistory()
     }
 
-    public func copyItem(_ item: ClipItem) {
+    public func handleQuit() {
+        if settings.clearHistoryOnQuit {
+            clearUnpinned()
+        }
+        if settings.clearSystemClipboardOnQuit {
+            NSPasteboard.general.clearContents()
+        }
+        NSApp.terminate(nil)
+    }
+
+    public func copyItem(_ item: ClipItem, forcePaste: Bool = false) {
         let pb = NSPasteboard.general
         suppressNextCapture = true
         pb.clearContents()
@@ -111,11 +154,19 @@ public final class ClipboardHistoryStore: ObservableObject {
             }
         }
         lastChangeCount = pb.changeCount
+        if let idx = items.firstIndex(where: { $0.id == item.id }) {
+            items[idx].lastCopiedAt = Date()
+            items[idx].copyCount += 1
+            saveHistory()
+        }
+        if forcePaste || settings.pasteAutomatically {
+            synthesizePaste()
+        }
     }
 
-    /// Copies the OCR text from an image item (or runs Vision OCR synchronously if not yet extracted),
-    /// and attempts to paste it into the active app if Accessibility permission is granted.
-    public func copyAndPasteOCRText(of item: ClipItem) {
+    /// Extracts (if needed), copies, and optionally pastes the OCR text from an image item.
+    @discardableResult
+    public func copyAndPasteOCRText(of item: ClipItem, pasteAfter: Bool = true) -> String? {
         var textToCopy = item.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines)
         if (textToCopy == nil || textToCopy?.isEmpty == true),
            item.kind == .image,
@@ -125,12 +176,12 @@ public final class ClipboardHistoryStore: ObservableObject {
             if let extracted = textToCopy, !extracted.isEmpty,
                let idx = items.firstIndex(where: { $0.id == item.id }) {
                 items[idx].ocrText = extracted
-                save()
+                saveHistory()
             }
         }
         guard let text = textToCopy, !text.isEmpty else {
             statusHint = "No text found in image"
-            return
+            return nil
         }
         let pb = NSPasteboard.general
         suppressNextCapture = true
@@ -138,16 +189,21 @@ public final class ClipboardHistoryStore: ObservableObject {
         pb.setString(text, forType: .string)
         lastChangeCount = pb.changeCount
         statusHint = "Copied OCR text"
-        // Synthesize Cmd+V into the previous active app if Accessibility is enabled
-        if AXIsProcessTrusted() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                if let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
-                   let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) {
-                    down.flags = .maskCommand
-                    up.flags = .maskCommand
-                    down.post(tap: .cghidEventTap)
-                    up.post(tap: .cghidEventTap)
-                }
+        if pasteAfter {
+            synthesizePaste()
+        }
+        return text
+    }
+
+    private func synthesizePaste() {
+        guard AXIsProcessTrusted() else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
+               let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) {
+                down.flags = .maskCommand
+                up.flags = .maskCommand
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
             }
         }
     }
@@ -183,6 +239,14 @@ public final class ClipboardHistoryStore: ObservableObject {
         return rep.representation(using: .png, properties: [:])
     }
 
+    private func shouldIgnoreApp(_ bundleId: String?) -> Bool {
+        guard let bid = bundleId, !bid.isEmpty else { return false }
+        if settings.ignoreAllExceptListed {
+            return !settings.ignoredApps.contains(bid)
+        }
+        return settings.ignoredApps.contains(bid)
+    }
+
     private func checkPasteboard() {
         let pb = NSPasteboard.general
         guard pb.changeCount != lastChangeCount else { return }
@@ -192,28 +256,39 @@ public final class ClipboardHistoryStore: ObservableObject {
             suppressNextCapture = false
             return
         }
+        if settings.turnOff { return }
 
         let frontApp = NSWorkspace.shared.frontmostApplication
-        if let bid = frontApp?.bundleIdentifier, ignoredBundleIDs.contains(bid) {
-            return
+        if shouldIgnoreApp(frontApp?.bundleIdentifier) { return }
+
+        // Check ignored pasteboard types
+        if !settings.ignoredPasteboardTypes.isEmpty,
+           let types = pb.types?.map(\.rawValue) {
+            if types.contains(where: { settings.ignoredPasteboardTypes.contains($0) }) {
+                return
+            }
         }
         let sourceName = frontApp?.localizedName
 
-        // 1. Check images FIRST (macOS screenshots put both image bytes and sometimes metadata/UTI types)
-        if let png = extractPNGData(from: pb) {
+        // 1. Images (including screenshots)
+        if settings.saveImages, let png = extractPNGData(from: pb) {
             saveCapturedImage(png: png, sourceName: sourceName)
             return
         }
 
-        // 2. Files (and if a file is an image, save a thumbnail + run Vision OCR on it too!)
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+        // 2. Files
+        if settings.saveFiles,
+           let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !urls.isEmpty {
             let paths = urls.map(\.path)
             if items.first?.kind == .file && items.first?.filePaths == paths { return }
             let firstExt = urls.first?.pathExtension.lowercased() ?? ""
             let isImageFile = ["png", "jpg", "jpeg", "webp", "heic", "tiff"].contains(firstExt)
-            if isImageFile, let url = urls.first, let raw = try? Data(contentsOf: url),
-               let img = NSImage(data: raw), let png = Self.pngData(from: img) {
+            if isImageFile, settings.saveImages,
+               let url = urls.first,
+               let raw = try? Data(contentsOf: url),
+               let img = NSImage(data: raw),
+               let png = Self.pngData(from: img) {
                 saveCapturedImage(png: png, sourceName: sourceName)
                 return
             }
@@ -222,21 +297,20 @@ public final class ClipboardHistoryStore: ObservableObject {
         }
 
         // 3. Text
-        if let text = pb.string(forType: .string) {
+        if settings.saveText, let text = pb.string(forType: .string) {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
+            for pattern in settings.ignoredRegexes where !pattern.isEmpty {
+                if text.range(of: pattern, options: .regularExpression) != nil {
+                    return
+                }
+            }
             if let existing = items.firstIndex(where: { $0.kind == .text && $0.text == text }) {
                 var moved = items.remove(at: existing)
-                moved = ClipItem(
-                    id: moved.id,
-                    kind: .text,
-                    text: moved.text,
-                    isPinned: moved.isPinned,
-                    createdAt: Date(),
-                    sourceApp: sourceName
-                )
+                moved.lastCopiedAt = Date()
+                moved.copyCount += 1
                 items.insert(moved, at: 0)
-                save()
+                saveHistory()
                 return
             }
             prepend(ClipItem(kind: .text, text: text, sourceApp: sourceName))
@@ -249,7 +323,7 @@ public final class ClipboardHistoryStore: ObservableObject {
         guard (try? png.write(to: dest, options: .atomic)) != nil else { return }
         let item = ClipItem(kind: .image, imageFileName: fileName, sourceApp: sourceName)
         prepend(item)
-        if ocrEnabled {
+        if settings.ocrEnabled {
             let itemId = item.id
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let extracted = VisionOCR.extractText(from: png)
@@ -257,7 +331,7 @@ public final class ClipboardHistoryStore: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, let idx = self.items.firstIndex(where: { $0.id == itemId }) else { return }
                     self.items[idx].ocrText = extracted
-                    self.save()
+                    self.saveHistory()
                 }
             }
         }
@@ -269,24 +343,36 @@ public final class ClipboardHistoryStore: ObservableObject {
         items = items.filter { entry in
             if entry.isPinned { return true }
             unpinnedCount += 1
-            if unpinnedCount <= maxItems { return true }
+            if unpinnedCount <= settings.maxHistorySize { return true }
             if let name = entry.imageFileName {
                 try? FileManager.default.removeItem(at: imagesDir.appendingPathComponent(name))
             }
             return false
         }
-        save()
+        saveHistory()
     }
 
-    private func load() {
+    private func loadHistory() {
         guard let data = try? Data(contentsOf: historyFile),
               let decoded = try? JSONDecoder().decode([ClipItem].self, from: data) else { return }
         self.items = decoded
     }
 
-    private func save() {
+    private func saveHistory() {
         guard let data = try? JSONEncoder().encode(items) else { return }
         try? data.write(to: historyFile, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: historyFile.path)
+    }
+
+    private func loadSettings() {
+        guard let data = try? Data(contentsOf: settingsFile),
+              let decoded = try? JSONDecoder().decode(BeamClipSettings.self, from: data) else { return }
+        self.settings = decoded
+    }
+
+    private func saveSettings() {
+        guard let data = try? JSONEncoder().encode(settings) else { return }
+        try? data.write(to: settingsFile, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: settingsFile.path)
     }
 }

@@ -44,73 +44,83 @@ struct BeamClipApp: App {
         Window("About BeamClip", id: "about") {
             BeamClipAboutView()
         }
+        .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
     }
 }
 
 private struct BeamClipAboutView: View {
     var body: some View {
-        VStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(Color.primary.opacity(0.08))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16)
-                            .stroke(Color.primary.opacity(0.14), lineWidth: 1)
-                    )
-                    .frame(width: 64, height: 64)
-                Image(systemName: "paperclip")
-                    .font(.system(size: 28, weight: .semibold))
-                    .foregroundStyle(.primary)
-            }
+        ZStack {
+            LiquidGlassBackground(cornerRadius: 22)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 0.75)
+                )
 
-            Text("BeamClip")
-                .font(.title2.weight(.bold))
+            VStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 18)
+                        .fill(Color.white.opacity(0.12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18)
+                                .stroke(Color.white.opacity(0.24), lineWidth: 0.75)
+                        )
+                        .frame(width: 68, height: 68)
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 30, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
 
-            Text("Version 1.0.0")
+                Text("BeamClip")
+                    .font(.title2.weight(.bold))
+
+                Text("Version 1.0.0")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 8) {
+                    Link("GitHub", destination: URL(string: "https://github.com/Prince-Japheth/beamclip")!)
+                    Text("|").foregroundStyle(.tertiary)
+                    Link("BeamLink Mac", destination: URL(string: "https://github.com/Prince-Japheth/beamlink-macos")!)
+                    Text("|").foregroundStyle(.tertiary)
+                    Link("BeamLink Android", destination: URL(string: "https://github.com/Prince-Japheth/beamlink-android")!)
+                }
                 .font(.callout)
-                .foregroundStyle(.secondary)
 
-            HStack(spacing: 8) {
-                Link("GitHub", destination: URL(string: "https://github.com/Prince-Japheth/beamclip")!)
-                Text("|").foregroundStyle(.tertiary)
-                Link("BeamLink Mac", destination: URL(string: "https://github.com/Prince-Japheth/beamlink-macos")!)
-                Text("|").foregroundStyle(.tertiary)
-                Link("BeamLink Android", destination: URL(string: "https://github.com/Prince-Japheth/beamlink-android")!)
+                Text("On-device Vision OCR clipboard manager.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
+
+                Text("Copyright © Prince Japheth")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
-            .font(.callout)
-
-            Text("On-device Vision OCR clipboard manager.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.top, 2)
-
-            Text("Copyright © Prince Japheth")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
+            .padding(.horizontal, 30)
+            .padding(.vertical, 26)
         }
-        .padding(.horizontal, 28)
-        .padding(.vertical, 24)
-        .frame(width: 340)
+        .frame(width: 340, height: 270)
     }
 }
 
-/// Real behind-window Liquid Glass blur (alphaValue = 1.0 required for live WindowServer compositing).
+/// Pure Liquid Glass behind-window blur (alphaValue = 1.0 required for live WindowServer compositing).
 private struct LiquidGlassBackground: NSViewRepresentable {
+    var cornerRadius: CGFloat = 14
     func makeNSView(context: Context) -> NSVisualEffectView {
         let v = NSVisualEffectView()
-        v.material = .hudWindow
+        v.material = .popover
         v.blendingMode = .behindWindow
         v.state = .active
         v.alphaValue = 1.0
         v.wantsLayer = true
-        v.layer?.cornerRadius = 12
+        v.layer?.cornerRadius = cornerRadius
         v.layer?.masksToBounds = true
         return v
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = .hudWindow
+        nsView.material = .popover
         nsView.blendingMode = .behindWindow
         nsView.state = .active
         nsView.alphaValue = 1.0
@@ -478,11 +488,12 @@ private struct MaccyRow: View {
                     .help("Copy & paste OCR text (⇧⌘V)")
             }
 
-            if shortcutLabel == "pin" {
+            if item.isPinned {
                 Image(systemName: "pin.fill")
                     .font(.caption2)
-                    .foregroundStyle(isSelected ? Color.white.opacity(0.9) : Color.secondary)
-            } else if !shortcutLabel.isEmpty {
+                    .foregroundStyle(isSelected ? Color.white.opacity(0.95) : Color.accentColor)
+            }
+            if !shortcutLabel.isEmpty && shortcutLabel != "pin" {
                 Text(shortcutLabel)
                     .font(.caption)
                     .monospacedDigit()

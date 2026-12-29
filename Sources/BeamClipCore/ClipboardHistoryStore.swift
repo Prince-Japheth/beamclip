@@ -1,14 +1,18 @@
 import AppKit
+import ApplicationServices
 import Foundation
 
-/// Persistent clipboard history store with automatic NSPasteboard polling, pinning,
-/// background Vision OCR for copied images, and instant multi-token search.
+/// Persistent clipboard history store with robust NSPasteboard monitoring (including screenshots
+/// stored as PNG, TIFF, JPEG, NSImage objects, or image file URLs), pinning, background Vision OCR,
+/// and instant multi-token search.
 @MainActor
 public final class ClipboardHistoryStore: ObservableObject {
     @Published public private(set) var items: [ClipItem] = []
     @Published public var searchQuery: String = ""
     @Published public var maxItems: Int = 200
     @Published public var ocrEnabled: Bool = true
+    @Published public var showPreviewPane: Bool = false
+    @Published public var statusHint: String?
     @Published public var ignoredBundleIDs: Set<String> = [
         "com.1password.1password",
         "com.agilebits.onepassword7",
@@ -50,7 +54,7 @@ public final class ClipboardHistoryStore: ObservableObject {
 
     public func startMonitoring() {
         timer?.invalidate()
-        let t = Timer(timeInterval: 0.45, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.checkPasteboard()
             }
@@ -109,13 +113,74 @@ public final class ClipboardHistoryStore: ObservableObject {
         lastChangeCount = pb.changeCount
     }
 
-    public func copyOCRText(of item: ClipItem) {
-        guard let ocr = item.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines), !ocr.isEmpty else { return }
+    /// Copies the OCR text from an image item (or runs Vision OCR synchronously if not yet extracted),
+    /// and attempts to paste it into the active app if Accessibility permission is granted.
+    public func copyAndPasteOCRText(of item: ClipItem) {
+        var textToCopy = item.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (textToCopy == nil || textToCopy?.isEmpty == true),
+           item.kind == .image,
+           let url = imageURL(for: item),
+           let data = try? Data(contentsOf: url) {
+            textToCopy = VisionOCR.extractText(from: data)
+            if let extracted = textToCopy, !extracted.isEmpty,
+               let idx = items.firstIndex(where: { $0.id == item.id }) {
+                items[idx].ocrText = extracted
+                save()
+            }
+        }
+        guard let text = textToCopy, !text.isEmpty else {
+            statusHint = "No text found in image"
+            return
+        }
         let pb = NSPasteboard.general
         suppressNextCapture = true
         pb.clearContents()
-        pb.setString(ocr, forType: .string)
+        pb.setString(text, forType: .string)
         lastChangeCount = pb.changeCount
+        statusHint = "Copied OCR text"
+        // Synthesize Cmd+V into the previous active app if Accessibility is enabled
+        if AXIsProcessTrusted() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                if let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
+                   let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) {
+                    down.flags = .maskCommand
+                    up.flags = .maskCommand
+                    down.post(tap: .cghidEventTap)
+                    up.post(tap: .cghidEventTap)
+                }
+            }
+        }
+    }
+
+    private func extractPNGData(from pb: NSPasteboard) -> Data? {
+        if let png = pb.data(forType: .png), !png.isEmpty {
+            return png
+        }
+        let imageTypes: [NSPasteboard.PasteboardType] = [
+            .tiff,
+            NSPasteboard.PasteboardType("public.jpeg"),
+            NSPasteboard.PasteboardType("public.heic"),
+            NSPasteboard.PasteboardType("com.apple.pict")
+        ]
+        for type in imageTypes {
+            if let raw = pb.data(forType: type),
+               let img = NSImage(data: raw),
+               let png = Self.pngData(from: img) {
+                return png
+            }
+        }
+        if let objs = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
+           let first = objs.first,
+           let png = Self.pngData(from: first) {
+            return png
+        }
+        return nil
+    }
+
+    private static func pngData(from image: NSImage) -> Data? {
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff) else { return nil }
+        return rep.representation(using: .png, properties: [:])
     }
 
     private func checkPasteboard() {
@@ -134,42 +199,29 @@ public final class ClipboardHistoryStore: ObservableObject {
         }
         let sourceName = frontApp?.localizedName
 
-        // Files
+        // 1. Check images FIRST (macOS screenshots put both image bytes and sometimes metadata/UTI types)
+        if let png = extractPNGData(from: pb) {
+            saveCapturedImage(png: png, sourceName: sourceName)
+            return
+        }
+
+        // 2. Files (and if a file is an image, save a thumbnail + run Vision OCR on it too!)
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !urls.isEmpty {
             let paths = urls.map(\.path)
             if items.first?.kind == .file && items.first?.filePaths == paths { return }
+            let firstExt = urls.first?.pathExtension.lowercased() ?? ""
+            let isImageFile = ["png", "jpg", "jpeg", "webp", "heic", "tiff"].contains(firstExt)
+            if isImageFile, let url = urls.first, let raw = try? Data(contentsOf: url),
+               let img = NSImage(data: raw), let png = Self.pngData(from: img) {
+                saveCapturedImage(png: png, sourceName: sourceName)
+                return
+            }
             prepend(ClipItem(kind: .file, filePaths: paths, sourceApp: sourceName))
             return
         }
 
-        // Images (with automatic Vision OCR in the background)
-        if let imgData = pb.data(forType: .png) ?? pb.data(forType: .tiff),
-           let nsImage = NSImage(data: imgData),
-           let tiff = nsImage.tiffRepresentation,
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            let fileName = "\(UUID().uuidString.lowercased()).png"
-            let dest = imagesDir.appendingPathComponent(fileName)
-            guard (try? png.write(to: dest, options: .atomic)) != nil else { return }
-            let item = ClipItem(kind: .image, imageFileName: fileName, sourceApp: sourceName)
-            prepend(item)
-            if ocrEnabled {
-                let itemId = item.id
-                DispatchQueue.global(qos: .utility).async { [weak self] in
-                    let extracted = VisionOCR.extractText(from: png)
-                    guard let extracted, !extracted.isEmpty else { return }
-                    Task { @MainActor [weak self] in
-                        guard let self, let idx = self.items.firstIndex(where: { $0.id == itemId }) else { return }
-                        self.items[idx].ocrText = extracted
-                        self.save()
-                    }
-                }
-            }
-            return
-        }
-
-        // Text
+        // 3. Text
         if let text = pb.string(forType: .string) {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
@@ -191,9 +243,28 @@ public final class ClipboardHistoryStore: ObservableObject {
         }
     }
 
+    private func saveCapturedImage(png: Data, sourceName: String?) {
+        let fileName = "\(UUID().uuidString.lowercased()).png"
+        let dest = imagesDir.appendingPathComponent(fileName)
+        guard (try? png.write(to: dest, options: .atomic)) != nil else { return }
+        let item = ClipItem(kind: .image, imageFileName: fileName, sourceApp: sourceName)
+        prepend(item)
+        if ocrEnabled {
+            let itemId = item.id
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let extracted = VisionOCR.extractText(from: png)
+                guard let extracted, !extracted.isEmpty else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, let idx = self.items.firstIndex(where: { $0.id == itemId }) else { return }
+                    self.items[idx].ocrText = extracted
+                    self.save()
+                }
+            }
+        }
+    }
+
     private func prepend(_ item: ClipItem) {
         items.insert(item, at: 0)
-        // Trim oldest unpinned items beyond maxItems
         var unpinnedCount = 0
         items = items.filter { entry in
             if entry.isPinned { return true }

@@ -31,8 +31,9 @@ public final class ClipboardHistoryStore: ObservableObject {
     private let settingsFile: URL
     private var timer: Timer?
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
-    private var pendingImageChangeCount: Int?
-    private var pendingImageRetries: Int = 0
+    private var pendingChangeCount: Int?
+    private var pendingRetries: Int = 0
+    private var lastCapturedHadImage: Bool = false
 
     public init(appFolderName: String = "BeamClip", monitorPasteboard: Bool = true) {
         let base = FileManager.default.homeDirectoryForCurrentUser
@@ -52,6 +53,7 @@ public final class ClipboardHistoryStore: ObservableObject {
         refreshMenuBarTitle()
         if monitorPasteboard {
             captureCurrentImageIfMissing()
+            lastCapturedHadImage = hasDeclaredImageType(NSPasteboard.general)
             startMonitoring()
         }
     }
@@ -239,6 +241,9 @@ public final class ClipboardHistoryStore: ObservableObject {
             }
         }
         lastChangeCount = pb.changeCount
+        pendingChangeCount = nil
+        pendingRetries = 0
+        lastCapturedHadImage = (item.kind == .image)
         if let idx = items.firstIndex(where: { $0.id == item.id }) {
             let now = Date()
             items[idx].lastCopiedAt = now
@@ -277,6 +282,9 @@ public final class ClipboardHistoryStore: ObservableObject {
         pb.clearContents()
         pb.setString(text, forType: .string)
         lastChangeCount = pb.changeCount
+        pendingChangeCount = nil
+        pendingRetries = 0
+        lastCapturedHadImage = false
         refreshMenuBarTitle()
         statusHint = "Copied OCR text"
         if pasteAfter {
@@ -392,66 +400,95 @@ public final class ClipboardHistoryStore: ObservableObject {
     private func checkPasteboard() {
         let pb = NSPasteboard.general
         let currentCount = pb.changeCount
-        guard currentCount != lastChangeCount else { return }
-        logDiag("changeCount=\(currentCount) types=\(pb.types?.map(\.rawValue) ?? []) hasImg=\(hasDeclaredImageType(pb))")
+        let types = pb.types?.map(\.rawValue) ?? []
+        let hasItems = !(pb.pasteboardItems ?? []).isEmpty
+        let hasImg = hasDeclaredImageType(pb)
+
+        let isNewCount = currentCount != lastChangeCount
+        let lateImageArrived = !isNewCount && !lastCapturedHadImage && settings.saveImages && hasImg
+        guard isNewCount || lateImageArrived else { return }
 
         if settings.turnOff {
             lastChangeCount = currentCount
-            pendingImageChangeCount = nil
-            pendingImageRetries = 0
+            lastCapturedHadImage = hasImg
+            pendingChangeCount = nil
+            pendingRetries = 0
             return
         }
 
         let frontApp = NSWorkspace.shared.frontmostApplication
         if shouldIgnoreApp(frontApp?.bundleIdentifier) {
             lastChangeCount = currentCount
-            pendingImageChangeCount = nil
-            pendingImageRetries = 0
+            lastCapturedHadImage = hasImg
+            pendingChangeCount = nil
+            pendingRetries = 0
             return
         }
 
         // Check ignored pasteboard types
         if !settings.ignoredPasteboardTypes.isEmpty,
-           let types = pb.types?.map(\.rawValue) {
-            if types.contains(where: { settings.ignoredPasteboardTypes.contains($0) }) {
-                lastChangeCount = currentCount
-                pendingImageChangeCount = nil
-                pendingImageRetries = 0
-                return
-            }
+           types.contains(where: { settings.ignoredPasteboardTypes.contains($0) }) {
+            lastChangeCount = currentCount
+            lastCapturedHadImage = hasImg
+            pendingChangeCount = nil
+            pendingRetries = 0
+            return
         }
         let sourceName = frontApp?.localizedName
 
-        // 1. Images (including screenshots & lazy Chromium/Slack web image promises)
-        if settings.saveImages, hasDeclaredImageType(pb) {
+        // 0. Chromium/Slack calls clearContents() first (changeCount bumps with types=[]),
+        // then asynchronously writes PNG data onto the same changeCount. Wait for it!
+        if isNewCount && types.isEmpty && !hasItems {
+            if pendingChangeCount != currentCount {
+                pendingChangeCount = currentCount
+                pendingRetries = 1
+                logDiag("deferred empty pasteboard changeCount=\(currentCount)")
+                return
+            }
+            if pendingRetries < 45 {
+                pendingRetries += 1
+                return
+            }
+            logDiag("gave up empty pasteboard changeCount=\(currentCount)")
+            lastChangeCount = currentCount
+            lastCapturedHadImage = false
+            pendingChangeCount = nil
+            pendingRetries = 0
+            return
+        }
+
+        // 1. Images (including screenshots, lazy Chromium/Slack data providers & late-arriving images)
+        if settings.saveImages, hasImg {
             if let png = extractPNGData(from: pb) {
                 lastChangeCount = currentCount
-                pendingImageChangeCount = nil
-                pendingImageRetries = 0
+                lastCapturedHadImage = true
+                pendingChangeCount = nil
+                pendingRetries = 0
                 logDiag("captured image changeCount=\(currentCount) bytes=\(png.count) src=\(sourceName ?? "nil")")
                 saveCapturedImage(png: png, sourceName: sourceName)
                 return
             }
-            // Chromium / Slack advertise image UTIs before populating bytes;
-            // retry across poll ticks (~10.5s) instead of permanently skipping this changeCount.
-            if pendingImageChangeCount != currentCount {
-                pendingImageChangeCount = currentCount
-                pendingImageRetries = 1
-                logDiag("deferred lazy image changeCount=\(currentCount) types=\(pb.types?.map(\.rawValue) ?? [])")
+            if pendingChangeCount != currentCount {
+                pendingChangeCount = currentCount
+                pendingRetries = 1
+                logDiag("deferred lazy image changeCount=\(currentCount) types=\(types)")
                 return
             }
-            if pendingImageRetries < 30 {
-                pendingImageRetries += 1
+            if pendingRetries < 45 {
+                pendingRetries += 1
                 return
             }
-            logDiag("gave up lazy image changeCount=\(currentCount) after 30 retries")
-            pendingImageChangeCount = nil
-            pendingImageRetries = 0
+            logDiag("gave up lazy image changeCount=\(currentCount) after 45 retries")
+            pendingChangeCount = nil
+            pendingRetries = 0
         }
 
+        guard isNewCount else { return }
         lastChangeCount = currentCount
-        pendingImageChangeCount = nil
-        pendingImageRetries = 0
+        lastCapturedHadImage = false
+        pendingChangeCount = nil
+        pendingRetries = 0
+        logDiag("changeCount=\(currentCount) types=\(types) hasImg=\(hasImg)")
 
         // 2. Files
         if settings.saveFiles,

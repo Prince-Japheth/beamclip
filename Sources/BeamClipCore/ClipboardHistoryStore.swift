@@ -31,6 +31,8 @@ public final class ClipboardHistoryStore: ObservableObject {
     private let settingsFile: URL
     private var timer: Timer?
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
+    private var pendingImageChangeCount: Int?
+    private var pendingImageRetries: Int = 0
 
     public init(appFolderName: String = "BeamClip") {
         let base = FileManager.default.homeDirectoryForCurrentUser
@@ -254,21 +256,73 @@ public final class ClipboardHistoryStore: ObservableObject {
         }
     }
 
+    private func hasDeclaredImageType(_ pb: NSPasteboard) -> Bool {
+        let imageTypeNames: Set<String> = [
+            NSPasteboard.PasteboardType.png.rawValue,
+            "Apple PNG pasteboard type",
+            NSPasteboard.PasteboardType.tiff.rawValue,
+            "NeXT TIFF v4.0 pasteboard type",
+            "public.jpeg",
+            "public.heic",
+            "org.webmproject.webp",
+            "public.webp",
+            "com.apple.pict"
+        ]
+        if let types = pb.types?.map(\.rawValue), types.contains(where: { imageTypeNames.contains($0) }) {
+            return true
+        }
+        if let items = pb.pasteboardItems {
+            for item in items where item.types.contains(where: { imageTypeNames.contains($0.rawValue) }) {
+                return true
+            }
+        }
+        return false
+    }
+
     private func extractPNGData(from pb: NSPasteboard) -> Data? {
-        if let png = pb.data(forType: .png), !png.isEmpty {
-            return png
+        let pngTypes: [NSPasteboard.PasteboardType] = [
+            .png,
+            NSPasteboard.PasteboardType("Apple PNG pasteboard type")
+        ]
+        for type in pngTypes {
+            if let png = pb.data(forType: type), !png.isEmpty {
+                return png
+            }
+        }
+        if let items = pb.pasteboardItems {
+            for item in items {
+                for type in pngTypes {
+                    if let png = item.data(forType: type), !png.isEmpty {
+                        return png
+                    }
+                }
+            }
         }
         let imageTypes: [NSPasteboard.PasteboardType] = [
             .tiff,
+            NSPasteboard.PasteboardType("NeXT TIFF v4.0 pasteboard type"),
             NSPasteboard.PasteboardType("public.jpeg"),
             NSPasteboard.PasteboardType("public.heic"),
+            NSPasteboard.PasteboardType("org.webmproject.webp"),
+            NSPasteboard.PasteboardType("public.webp"),
             NSPasteboard.PasteboardType("com.apple.pict")
         ]
         for type in imageTypes {
-            if let raw = pb.data(forType: type),
+            if let raw = pb.data(forType: type), !raw.isEmpty,
                let img = NSImage(data: raw),
                let png = Self.pngData(from: img) {
                 return png
+            }
+        }
+        if let items = pb.pasteboardItems {
+            for item in items {
+                for type in imageTypes {
+                    if let raw = item.data(forType: type), !raw.isEmpty,
+                       let img = NSImage(data: raw),
+                       let png = Self.pngData(from: img) {
+                        return png
+                    }
+                }
             }
         }
         if let objs = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
@@ -295,28 +349,63 @@ public final class ClipboardHistoryStore: ObservableObject {
 
     private func checkPasteboard() {
         let pb = NSPasteboard.general
-        guard pb.changeCount != lastChangeCount else { return }
-        lastChangeCount = pb.changeCount
+        let currentCount = pb.changeCount
+        guard currentCount != lastChangeCount else { return }
 
-        if settings.turnOff { return }
+        if settings.turnOff {
+            lastChangeCount = currentCount
+            pendingImageChangeCount = nil
+            pendingImageRetries = 0
+            return
+        }
 
         let frontApp = NSWorkspace.shared.frontmostApplication
-        if shouldIgnoreApp(frontApp?.bundleIdentifier) { return }
+        if shouldIgnoreApp(frontApp?.bundleIdentifier) {
+            lastChangeCount = currentCount
+            pendingImageChangeCount = nil
+            pendingImageRetries = 0
+            return
+        }
 
         // Check ignored pasteboard types
         if !settings.ignoredPasteboardTypes.isEmpty,
            let types = pb.types?.map(\.rawValue) {
             if types.contains(where: { settings.ignoredPasteboardTypes.contains($0) }) {
+                lastChangeCount = currentCount
+                pendingImageChangeCount = nil
+                pendingImageRetries = 0
                 return
             }
         }
         let sourceName = frontApp?.localizedName
 
-        // 1. Images (including screenshots)
-        if settings.saveImages, let png = extractPNGData(from: pb) {
-            saveCapturedImage(png: png, sourceName: sourceName)
-            return
+        // 1. Images (including screenshots & lazy Chromium/web image promises)
+        if settings.saveImages, hasDeclaredImageType(pb) {
+            if let png = extractPNGData(from: pb) {
+                lastChangeCount = currentCount
+                pendingImageChangeCount = nil
+                pendingImageRetries = 0
+                saveCapturedImage(png: png, sourceName: sourceName)
+                return
+            }
+            // Chromium / web browsers advertise image UTIs before populating bytes;
+            // retry across a few poll ticks instead of permanently skipping this changeCount.
+            if pendingImageChangeCount != currentCount {
+                pendingImageChangeCount = currentCount
+                pendingImageRetries = 1
+                return
+            }
+            if pendingImageRetries < 8 {
+                pendingImageRetries += 1
+                return
+            }
+            pendingImageChangeCount = nil
+            pendingImageRetries = 0
         }
+
+        lastChangeCount = currentCount
+        pendingImageChangeCount = nil
+        pendingImageRetries = 0
 
         // 2. Files
         if settings.saveFiles,

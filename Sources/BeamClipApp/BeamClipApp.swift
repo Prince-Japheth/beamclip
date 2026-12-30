@@ -4,6 +4,7 @@ import Combine
 import ImageIO
 import SwiftUI
 
+@MainActor
 private enum BeamClipImageCache {
     static let cache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 import Vision
 
 public enum ClipItemKind: String, Codable, Sendable {
@@ -184,10 +185,20 @@ public struct ClipItem: Identifiable, Codable, Sendable, Equatable {
 
 public enum VisionOCR {
     /// Extracts readable text from an image using Apple Vision (`VNRecognizeTextRequest`).
+    /// Uses thread-safe `CGImageSource` downsampled to 2048px so 12MP web/Slack images OCR fast.
     /// Falls back from `.accurate` to `.fast` if Neural Engine / E5RT throws on macOS 27.
     nonisolated public static func extractText(from imageData: Data) -> String? {
-        guard let nsImage = NSImage(data: imageData),
-              let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil) else {
+            return nil
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2048
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             return nil
         }
         for level in [VNRequestTextRecognitionLevel.accurate, .fast] {

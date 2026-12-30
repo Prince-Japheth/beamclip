@@ -75,7 +75,23 @@ public final class ClipboardHistoryStore: ObservableObject {
             return size == png.count
         }
         if !alreadyHaveSameSize {
+            logDiag("startup rescue captured image bytes=\(png.count)")
             saveCapturedImage(png: png, sourceName: NSWorkspace.shared.frontmostApplication?.localizedName)
+        }
+    }
+
+    private func logDiag(_ msg: String) {
+        let logURL = storageDir.appendingPathComponent("capture.log")
+        let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(msg)\n"
+        if let data = line.data(using: .utf8) {
+            if FileManager.default.fileExists(atPath: logURL.path),
+               let fh = try? FileHandle(forWritingTo: logURL) {
+                fh.seekToEndOfFile()
+                fh.write(data)
+                try? fh.close()
+            } else {
+                try? data.write(to: logURL)
+            }
         }
     }
 
@@ -405,26 +421,29 @@ public final class ClipboardHistoryStore: ObservableObject {
         }
         let sourceName = frontApp?.localizedName
 
-        // 1. Images (including screenshots & lazy Chromium/web image promises)
+        // 1. Images (including screenshots & lazy Chromium/Slack web image promises)
         if settings.saveImages, hasDeclaredImageType(pb) {
             if let png = extractPNGData(from: pb) {
                 lastChangeCount = currentCount
                 pendingImageChangeCount = nil
                 pendingImageRetries = 0
+                logDiag("captured image changeCount=\(currentCount) bytes=\(png.count) src=\(sourceName ?? "nil")")
                 saveCapturedImage(png: png, sourceName: sourceName)
                 return
             }
-            // Chromium / web browsers advertise image UTIs before populating bytes;
+            // Chromium / Slack advertise image UTIs before populating bytes;
             // retry across poll ticks (~10.5s) instead of permanently skipping this changeCount.
             if pendingImageChangeCount != currentCount {
                 pendingImageChangeCount = currentCount
                 pendingImageRetries = 1
+                logDiag("deferred lazy image changeCount=\(currentCount) types=\(pb.types?.map(\.rawValue) ?? [])")
                 return
             }
             if pendingImageRetries < 30 {
                 pendingImageRetries += 1
                 return
             }
+            logDiag("gave up lazy image changeCount=\(currentCount) after 30 retries")
             pendingImageChangeCount = nil
             pendingImageRetries = 0
         }

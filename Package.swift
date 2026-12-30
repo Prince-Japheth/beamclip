@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .library(name: "BeamClipCore", targets: ["BeamClipCore"]),
+        .library(name: "BeamClipUI", targets: ["BeamClipUI"]),
         .executable(name: "BeamClip", targets: ["BeamClipApp"])
     ],
     targets: [
@@ -13,9 +14,14 @@ let package = Package(
             name: "BeamClipCore",
             path: "Sources/BeamClipCore"
         ),
+        .target(
+            name: "BeamClipUI",
+            dependencies: ["BeamClipCore"],
+            path: "Sources/BeamClipUI"
+        ),
         .executableTarget(
             name: "BeamClipApp",
-            dependencies: ["BeamClipCore"],
+            dependencies: ["BeamClipCore", "BeamClipUI"],
             path: "Sources/BeamClipApp"
         )
     ]

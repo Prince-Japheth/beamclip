@@ -1,14 +1,15 @@
 import BeamClipCore
 import SwiftUI
 
-struct BeamClipPreferencesView: View {
+public struct BeamClipPreferencesView: View {
     @ObservedObject var store: ClipboardHistoryStore
+    public init(store: ClipboardHistoryStore) { self.store = store }
     @State private var ignoreTab = 0
     @State private var newIgnoreApp = ""
     @State private var newIgnoreType = ""
     @State private var newIgnoreRegex = ""
 
-    var body: some View {
+    public var body: some View {
         TabView {
             generalTab
                 .tabItem { Label("General", systemImage: "gearshape") }

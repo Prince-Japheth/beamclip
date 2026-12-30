@@ -393,6 +393,7 @@ public final class ClipboardHistoryStore: ObservableObject {
         let pb = NSPasteboard.general
         let currentCount = pb.changeCount
         guard currentCount != lastChangeCount else { return }
+        logDiag("changeCount=\(currentCount) types=\(pb.types?.map(\.rawValue) ?? []) hasImg=\(hasDeclaredImageType(pb))")
 
         if settings.turnOff {
             lastChangeCount = currentCount
@@ -497,9 +498,15 @@ public final class ClipboardHistoryStore: ObservableObject {
     private func saveCapturedImage(png: Data, sourceName: String?) {
         let fileName = "\(UUID().uuidString.lowercased()).png"
         let dest = imagesDir.appendingPathComponent(fileName)
-        guard (try? png.write(to: dest, options: .atomic)) != nil else { return }
+        do {
+            try png.write(to: dest, options: .atomic)
+        } catch {
+            logDiag("FAILED writing image \(fileName): \(error.localizedDescription)")
+            return
+        }
         let item = ClipItem(kind: .image, imageFileName: fileName, sourceApp: sourceName)
         prepend(item)
+        logDiag("SAVED image \(fileName) bytes=\(png.count) totalItems=\(items.count)")
         if settings.ocrEnabled {
             let itemId = item.id
             DispatchQueue.global(qos: .utility).async { [weak self] in

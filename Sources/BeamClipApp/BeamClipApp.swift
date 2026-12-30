@@ -1,7 +1,38 @@
 import AppKit
 import BeamClipCore
 import Combine
+import ImageIO
 import SwiftUI
+
+private enum BeamClipImageCache {
+    static let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 80
+        return c
+    }()
+
+    static func image(for url: URL, maxPixelSize: CGFloat) -> NSImage? {
+        let key = "\(url.path)|\(Int(maxPixelSize))" as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit
+        }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return NSImage(contentsOf: url)
+        }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+            let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            cache.setObject(img, forKey: key)
+            return img
+        }
+        return NSImage(contentsOf: url)
+    }
+}
 
 @main
 enum BeamClipMain {
@@ -599,7 +630,7 @@ struct BeamClipPopoverView: View {
                     if store.showPreviewPane, let item = selectedItem {
                         Divider().opacity(0.45)
                         VStack(alignment: .leading, spacing: 10) {
-                            if item.kind == .image, let url = store.imageURL(for: item), let img = NSImage(contentsOf: url) {
+                            if item.kind == .image, let url = store.imageURL(for: item), let img = BeamClipImageCache.image(for: url, maxPixelSize: 640) {
                                 Image(nsImage: img)
                                     .resizable()
                                     .aspectRatio(contentMode: .fit)
@@ -802,7 +833,7 @@ private struct MaccyRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            if item.kind == .image, let url = imageURL, let img = NSImage(contentsOf: url) {
+            if item.kind == .image, let url = imageURL, let img = BeamClipImageCache.image(for: url, maxPixelSize: 240) {
                 Image(nsImage: img)
                     .resizable()
                     .aspectRatio(contentMode: .fit)

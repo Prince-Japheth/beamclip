@@ -50,7 +50,24 @@ public final class ClipboardHistoryStore: ObservableObject {
         }
         loadHistory()
         refreshMenuBarTitle()
+        captureCurrentImageIfMissing()
         startMonitoring()
+    }
+
+    /// If the user already copied a web image before relaunching, capture it once if it isn't saved yet.
+    private func captureCurrentImageIfMissing() {
+        guard settings.saveImages, !settings.turnOff else { return }
+        let pb = NSPasteboard.general
+        guard hasDeclaredImageType(pb), let png = extractPNGData(from: pb) else { return }
+        let alreadyHaveSameSize = items.prefix(10).contains { item in
+            guard item.kind == .image, let url = imageURL(for: item),
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let size = attrs[.size] as? Int else { return false }
+            return size == png.count
+        }
+        if !alreadyHaveSameSize {
+            saveCapturedImage(png: png, sourceName: NSWorkspace.shared.frontmostApplication?.localizedName)
+        }
     }
 
     public var filteredItems: [ClipItem] {
@@ -389,13 +406,13 @@ public final class ClipboardHistoryStore: ObservableObject {
                 return
             }
             // Chromium / web browsers advertise image UTIs before populating bytes;
-            // retry across a few poll ticks instead of permanently skipping this changeCount.
+            // retry across poll ticks (~10.5s) instead of permanently skipping this changeCount.
             if pendingImageChangeCount != currentCount {
                 pendingImageChangeCount = currentCount
                 pendingImageRetries = 1
                 return
             }
-            if pendingImageRetries < 8 {
+            if pendingImageRetries < 30 {
                 pendingImageRetries += 1
                 return
             }

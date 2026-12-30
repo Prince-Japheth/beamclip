@@ -34,7 +34,7 @@ public final class ClipboardHistoryStore: ObservableObject {
     private var pendingImageChangeCount: Int?
     private var pendingImageRetries: Int = 0
 
-    public init(appFolderName: String = "BeamClip") {
+    public init(appFolderName: String = "BeamClip", monitorPasteboard: Bool = true) {
         let base = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config", isDirectory: true)
             .appendingPathComponent(appFolderName, isDirectory: true)
@@ -45,13 +45,22 @@ public final class ClipboardHistoryStore: ObservableObject {
         try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
         loadSettings()
         showPreviewPane = settings.openPreviewAutomatically
-        if Bundle.main.bundlePath.hasSuffix(".app") {
+        if monitorPasteboard && Bundle.main.bundlePath.hasSuffix(".app") {
             Self.applyLaunchAtLogin(enabled: settings.launchAtLogin)
         }
         loadHistory()
         refreshMenuBarTitle()
-        captureCurrentImageIfMissing()
-        startMonitoring()
+        if monitorPasteboard {
+            captureCurrentImageIfMissing()
+            startMonitoring()
+        }
+    }
+
+    /// Reloads persisted clipboard history and settings from disk (useful when shared with standalone BeamClip).
+    public func reloadFromDisk() {
+        loadSettings()
+        loadHistory()
+        refreshMenuBarTitle()
     }
 
     /// If the user already copied a web image before relaunching, capture it once if it isn't saved yet.

@@ -10,7 +10,7 @@ BeamClip works **100% standalone** with zero network access, and integrates clea
 - **Instant Clipboard History:** Text, files, and images saved locally with `0600` file permissions at `~/.config/beamclip/history.json`.
 - **On-Device Vision OCR:** Automatically extracts text from copied images using Apple's `VNRecognizeTextRequest` so searching finds words inside screenshots and lets you click **OCR** to copy just the extracted text.
 - **Pinning:** Pin important snippets so they stay at the top and survive **Clear Unpinned**.
-- **Privacy First:** Automatically ignores common password managers (1Password, Bitwarden, Keychain Access).
+- **Privacy First:** Never records clips copied while 1Password, Bitwarden, Keychain Access, or Apple Passwords is the front app, or clips any app marks as concealed or transient. This is always on. You can ignore more apps in Preferences.
 
 ## Build & Run
 ```bash

@@ -36,15 +36,44 @@ public final class ClipboardHistoryStore: ObservableObject {
     private let historyFile: URL
     private let settingsFile: URL
     private var timer: Timer?
-    private var lastChangeCount: Int = NSPasteboard.general.changeCount
+    private let pasteboard: NSPasteboard
+    private let frontmostApp: () -> SourceApp
+    private var lastFrontBundleId: String?
+    private var lastChangeCount: Int
+    /// A clip we refused. Data arriving late on the same change must be refused too.
+    private var blockedChangeCount: Int?
     private var pendingChangeCount: Int?
     private var pendingRetries: Int = 0
     private var lastCapturedHadImage: Bool = false
 
-    public init(appFolderName: String = "BeamClip", monitorPasteboard: Bool = true) {
-        let base = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config", isDirectory: true)
-            .appendingPathComponent(appFolderName, isDirectory: true)
+    struct SourceApp {
+        var bundleId: String?
+        var name: String?
+    }
+
+    public convenience init(appFolderName: String = "BeamClip", monitorPasteboard: Bool = true) {
+        self.init(
+            storageDir: FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".config", isDirectory: true)
+                .appendingPathComponent(appFolderName, isDirectory: true),
+            monitorPasteboard: monitorPasteboard,
+            pasteboard: .general,
+            frontmostApp: {
+                let app = NSWorkspace.shared.frontmostApplication
+                return SourceApp(bundleId: app?.bundleIdentifier, name: app?.localizedName)
+            }
+        )
+    }
+
+    init(
+        storageDir base: URL,
+        monitorPasteboard: Bool,
+        pasteboard: NSPasteboard,
+        frontmostApp: @escaping () -> SourceApp
+    ) {
+        self.pasteboard = pasteboard
+        self.frontmostApp = frontmostApp
+        self.lastChangeCount = pasteboard.changeCount
         self.storageDir = base
         self.imagesDir = base.appendingPathComponent("images", isDirectory: true)
         self.historyFile = base.appendingPathComponent("history.json")
@@ -59,7 +88,7 @@ public final class ClipboardHistoryStore: ObservableObject {
         refreshMenuBarTitle()
         if monitorPasteboard {
             captureCurrentImageIfMissing()
-            lastCapturedHadImage = hasDeclaredImageType(NSPasteboard.general)
+            lastCapturedHadImage = hasDeclaredImageType(pasteboard)
             startMonitoring()
         }
     }
@@ -74,7 +103,12 @@ public final class ClipboardHistoryStore: ObservableObject {
     /// If the user already copied a web image before relaunching, capture it once if it isn't saved yet.
     private func captureCurrentImageIfMissing() {
         guard settings.saveImages, !settings.turnOff else { return }
-        let pb = NSPasteboard.general
+        let pb = pasteboard
+        let source = frontmostApp()
+        guard !shouldIgnoreClip(on: pb, from: source) else {
+            blockedChangeCount = pb.changeCount
+            return
+        }
         guard hasDeclaredImageType(pb), let png = extractPNGData(from: pb) else { return }
         let alreadyHaveSameSize = items.prefix(10).contains { item in
             guard item.kind == .image, let url = imageURL(for: item),
@@ -84,7 +118,7 @@ public final class ClipboardHistoryStore: ObservableObject {
         }
         if !alreadyHaveSameSize {
             logDiag("startup rescue captured image bytes=\(png.count)")
-            saveCapturedImage(png: png, sourceName: NSWorkspace.shared.frontmostApplication?.localizedName)
+            saveCapturedImage(png: png, sourceName: source.name)
         }
     }
 
@@ -234,13 +268,13 @@ public final class ClipboardHistoryStore: ObservableObject {
             clearUnpinned()
         }
         if settings.clearSystemClipboardOnQuit {
-            NSPasteboard.general.clearContents()
+            pasteboard.clearContents()
         }
         NSApp.terminate(nil)
     }
 
     public func copyItem(_ item: ClipItem, forcePaste: Bool = false) {
-        let pb = NSPasteboard.general
+        let pb = pasteboard
         pb.clearContents()
         switch item.kind {
         case .text:
@@ -293,7 +327,7 @@ public final class ClipboardHistoryStore: ObservableObject {
             statusHint = "No text found in image"
             return nil
         }
-        let pb = NSPasteboard.general
+        let pb = pasteboard
         pb.clearContents()
         pb.setString(text, forType: .string)
         lastChangeCount = pb.changeCount
@@ -405,15 +439,32 @@ public final class ClipboardHistoryStore: ObservableObject {
     }
 
     private func shouldIgnoreApp(_ bundleId: String?) -> Bool {
-        guard let bid = bundleId, !bid.isEmpty else { return false }
+        guard let bid = bundleId, !bid.isEmpty else {
+            // An unknown app isn't on the allow list.
+            return settings.ignoreAllExceptListed
+        }
         if settings.ignoreAllExceptListed {
             return !settings.ignoredApps.contains(bid)
         }
         return settings.ignoredApps.contains(bid)
     }
 
-    private func checkPasteboard() {
-        let pb = NSPasteboard.general
+    /// The one check every capture path goes through. Built-in rules come first so no setting can bypass them.
+    private func shouldIgnoreClip(on pb: NSPasteboard, from source: SourceApp) -> Bool {
+        let types = Set((pb.types ?? []).map(\.rawValue))
+            .union((pb.pasteboardItems ?? []).flatMap { $0.types.map(\.rawValue) })
+        // The previous front app counts too: you can copy a password and switch away between two checks.
+        return SecretClipFilter.isMarkedSecret(types)
+            || SecretClipFilter.isPasswordApp(source.bundleId)
+            || SecretClipFilter.isPasswordApp(lastFrontBundleId)
+            || shouldIgnoreApp(source.bundleId)
+            || !types.isDisjoint(with: settings.ignoredPasteboardTypes)
+    }
+
+    func checkPasteboard() {
+        let frontApp = frontmostApp()
+        defer { lastFrontBundleId = frontApp.bundleId }
+        let pb = pasteboard
         let currentCount = pb.changeCount
         let types = pb.types?.map(\.rawValue) ?? []
         let hasItems = !(pb.pasteboardItems ?? []).isEmpty
@@ -422,6 +473,7 @@ public final class ClipboardHistoryStore: ObservableObject {
         let isNewCount = currentCount != lastChangeCount
         let lateImageArrived = !isNewCount && !lastCapturedHadImage && settings.saveImages && hasImg
         guard isNewCount || lateImageArrived else { return }
+        guard currentCount != blockedChangeCount else { return }
 
         if settings.turnOff {
             lastChangeCount = currentCount
@@ -431,25 +483,15 @@ public final class ClipboardHistoryStore: ObservableObject {
             return
         }
 
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        if shouldIgnoreApp(frontApp?.bundleIdentifier) {
+        if shouldIgnoreClip(on: pb, from: frontApp) {
+            blockedChangeCount = currentCount
             lastChangeCount = currentCount
             lastCapturedHadImage = hasImg
             pendingChangeCount = nil
             pendingRetries = 0
             return
         }
-
-        // Check ignored pasteboard types
-        if !settings.ignoredPasteboardTypes.isEmpty,
-           types.contains(where: { settings.ignoredPasteboardTypes.contains($0) }) {
-            lastChangeCount = currentCount
-            lastCapturedHadImage = hasImg
-            pendingChangeCount = nil
-            pendingRetries = 0
-            return
-        }
-        let sourceName = frontApp?.localizedName
+        let sourceName = frontApp.name
 
         // 0. Chromium/Slack calls clearContents() first (changeCount bumps with types=[]),
         // then asynchronously writes PNG data onto the same changeCount. Wait for it!

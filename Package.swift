@@ -23,6 +23,11 @@ let package = Package(
             name: "BeamClipApp",
             dependencies: ["BeamClipCore", "BeamClipUI"],
             path: "Sources/BeamClipApp"
+        ),
+        .testTarget(
+            name: "BeamClipCoreTests",
+            dependencies: ["BeamClipCore"],
+            path: "Tests/BeamClipCoreTests"
         )
     ]
 )

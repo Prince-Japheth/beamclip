@@ -7,10 +7,14 @@ import ServiceManagement
 /// pinning with custom hotkeys, background Vision OCR, and instant search.
 @MainActor
 public final class ClipboardHistoryStore: ObservableObject {
-    @Published public private(set) var items: [ClipItem] = []
+    @Published public private(set) var items: [ClipItem] = [] {
+        didSet { cachedFilteredItems = nil }
+    }
+    private var cachedFilteredItems: [ClipItem]?
     @Published public private(set) var menuBarRecentTitle: String?
     @Published public var settings: BeamClipSettings = BeamClipSettings() {
         didSet {
+            cachedFilteredItems = nil
             if oldValue.openPreviewAutomatically != settings.openPreviewAutomatically {
                 showPreviewPane = settings.openPreviewAutomatically
             }
@@ -21,7 +25,9 @@ public final class ClipboardHistoryStore: ObservableObject {
             refreshMenuBarTitle()
         }
     }
-    @Published public var searchQuery: String = ""
+    @Published public var searchQuery: String = "" {
+        didSet { cachedFilteredItems = nil }
+    }
     @Published public var showPreviewPane: Bool = true
     @Published public var statusHint: String?
 
@@ -97,7 +103,16 @@ public final class ClipboardHistoryStore: ObservableObject {
         }
     }
 
+    /// Filtered and sorted history. Cached because views read it many times per
+    /// render, and searching/sorting megabytes of text each time stalls the UI.
     public var filteredItems: [ClipItem] {
+        if let cachedFilteredItems { return cachedFilteredItems }
+        let result = computeFilteredItems()
+        cachedFilteredItems = result
+        return result
+    }
+
+    private func computeFilteredItems() -> [ClipItem] {
         let matching = items.filter { $0.matches(query: searchQuery, mode: settings.searchMode) }
         return matching.sorted { a, b in
             if a.isPinned != b.isPinned {

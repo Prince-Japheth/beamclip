@@ -147,7 +147,7 @@ public struct ClipItem: Identifiable, Codable, Sendable, Equatable {
         }
         switch kind {
         case .text:
-            let cleaned = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleaned = String((text ?? "").prefix(500)).trimmingCharacters(in: .whitespacesAndNewlines)
             return cleaned.isEmpty ? "(Empty text)" : String(cleaned.prefix(120))
         case .image:
             if let ocr = ocrText?.trimmingCharacters(in: .whitespacesAndNewlines), !ocr.isEmpty {

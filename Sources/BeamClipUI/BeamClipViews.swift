@@ -1,38 +1,6 @@
 import AppKit
 import BeamClipCore
-import ImageIO
 import SwiftUI
-
-@MainActor
-private enum BeamClipImageCache {
-    static let cache: NSCache<NSString, NSImage> = {
-        let c = NSCache<NSString, NSImage>()
-        c.countLimit = 80
-        return c
-    }()
-
-    static func image(for url: URL, maxPixelSize: CGFloat) -> NSImage? {
-        let key = "\(url.path)|\(Int(maxPixelSize))" as NSString
-        if let hit = cache.object(forKey: key) {
-            return hit
-        }
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            return NSImage(contentsOf: url)
-        }
-        let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-        ]
-        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
-            let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-            cache.setObject(img, forKey: key)
-            return img
-        }
-        return NSImage(contentsOf: url)
-    }
-}
 
 public struct BeamClipAboutView: View {
     public init() {}
@@ -149,6 +117,7 @@ public struct BeamClipPopoverView: View {
     @State private var selectedIndex: Int = 0
     @State private var hoveredID: UUID?
     @State private var keyMonitor: Any?
+    @State private var pointer = PointerTracker()
     @FocusState private var searchFocused: Bool
 
     private var visibleItems: [ClipItem] {
@@ -268,12 +237,16 @@ public struct BeamClipPopoverView: View {
                                             onClosePanel()
                                         } : nil
                                     )
-                                    .onHover { inside in
-                                        if inside {
-                                            hoveredID = item.id
-                                            selectedIndex = index
-                                        } else if hoveredID == item.id {
-                                            hoveredID = nil
+                                    .onContinuousHover { phase in
+                                        switch phase {
+                                        case .active:
+                                            // Rows sliding under a still pointer while scrolling must not
+                                            // change the selection (and reload the preview) each time.
+                                            guard pointer.didMove() else { return }
+                                            if hoveredID != item.id { hoveredID = item.id }
+                                            if selectedIndex != index { selectedIndex = index }
+                                        case .ended:
+                                            if hoveredID == item.id { hoveredID = nil }
                                         }
                                     }
                                     .onTapGesture {
@@ -319,12 +292,9 @@ public struct BeamClipPopoverView: View {
                     if store.showPreviewPane, let item = selectedItem {
                         Divider().opacity(0.45)
                         VStack(alignment: .leading, spacing: 10) {
-                            if item.kind == .image, let url = store.imageURL(for: item), let img = BeamClipImageCache.image(for: url, maxPixelSize: 640) {
-                                Image(nsImage: img)
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fit)
+                            if item.kind == .image, let url = store.imageURL(for: item) {
+                                ClipThumbnail(url: url, maxPixelSize: 640, cornerRadius: 8)
                                     .frame(maxWidth: .infinity, maxHeight: 190)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                                 Button("Paste OCR Text") {
                                     store.copyAndPasteOCRText(of: item, pasteAfter: true)
@@ -338,7 +308,7 @@ public struct BeamClipPopoverView: View {
                                         .font(.caption2.weight(.semibold))
                                         .foregroundStyle(.secondary)
                                     ScrollView {
-                                        Text(ocr)
+                                        Text(ocr.clippedForDisplay(5_000))
                                             .font(.caption)
                                             .textSelection(.enabled)
                                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -350,7 +320,7 @@ public struct BeamClipPopoverView: View {
                                 }
                             } else {
                                 ScrollView {
-                                    Text(item.text ?? item.filePaths.joined(separator: "\n"))
+                                    Text((item.text ?? item.filePaths.joined(separator: "\n")).clippedForDisplay(5_000))
                                         .font(.caption)
                                         .textSelection(.enabled)
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -397,6 +367,7 @@ public struct BeamClipPopoverView: View {
             .clipShape(shape)
         }
         .onAppear {
+            pointer.reset()
             searchFocused = true
             hoveredID = nil
             selectMostRecentItem()
@@ -407,6 +378,7 @@ public struct BeamClipPopoverView: View {
             removeKeyMonitor()
         }
         .onChange(of: openToken) { _, _ in
+            pointer.reset()
             searchFocused = true
             hoveredID = nil
             selectMostRecentItem()
@@ -509,6 +481,20 @@ public struct BeamClipPopoverView: View {
     }
 }
 
+/// Tells real pointer movement apart from content scrolling under the pointer.
+@MainActor
+private final class PointerTracker {
+    private var last = NSEvent.mouseLocation
+
+    func didMove() -> Bool {
+        let now = NSEvent.mouseLocation
+        defer { last = now }
+        return now != last
+    }
+
+    func reset() { last = NSEvent.mouseLocation }
+}
+
 private struct MaccyRow: View {
     let item: ClipItem
     let imageURL: URL?
@@ -522,14 +508,11 @@ private struct MaccyRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            if item.kind == .image, let url = imageURL, let img = BeamClipImageCache.image(for: url, maxPixelSize: 240) {
-                Image(nsImage: img)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: 68, maxHeight: imageHeight, alignment: .leading)
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            if item.kind == .image, let url = imageURL {
+                ClipThumbnail(url: url, maxPixelSize: 240, cornerRadius: 5)
+                    .frame(width: 68, height: imageHeight, alignment: .leading)
                 if let ocr = item.ocrText, !ocr.isEmpty {
-                    Text(ocr.replacingOccurrences(of: "\n", with: " "))
+                    Text(ocr.clippedForDisplay(300).replacingOccurrences(of: "\n", with: " "))
                         .font(.callout)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -587,7 +570,7 @@ private struct MaccyRow: View {
         if let custom = item.customTitle, !custom.isEmpty { return custom }
         switch item.kind {
         case .text:
-            let base = (item.text ?? "").trimmingCharacters(in: .whitespaces)
+            let base = (item.text ?? "").clippedForDisplay(300).trimmingCharacters(in: .whitespaces)
             return showSpecialSymbols ? base.replacingOccurrences(of: "\n", with: "↵") : base.replacingOccurrences(of: "\n", with: " ")
         case .file:
             return item.filePaths.first.map { ($0 as NSString).lastPathComponent } ?? "File"
